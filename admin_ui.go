@@ -22,22 +22,22 @@ var adminPageTmpl = template.Must(template.New("admin").Parse(`<!DOCTYPE html>
   input[type="text"] { width: 100%; box-sizing: border-box; padding: 9px 12px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 14px; }
   .btn { display: inline-block; padding: 8px 14px; border-radius: 6px; border: none; font-size: 13px; font-weight: 600; cursor: pointer; background: #0284c7; color: white; margin-top: 12px; margin-right: 8px; }
   .btn-danger { background: #b91c1c; }
-  .btn-ok { background: #15803d; }
   .tag { display: inline-block; background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 4px 10px; font-size: 12px; margin: 3px 4px 3px 0; }
+  .tag-allow { border-color: #15803d; color: #86efac; }
+  .tag-ask { border-color: #d97706; color: #fde68a; }
   .msg { background: #064e3b; color: #a7f3d0; padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 13px; }
-  .ticket { background: #0f172a; border-left: 4px solid #f59e0b; padding: 12px; border-radius: 6px; margin-bottom: 10px; font-size: 13px; }
 </style>
 </head>
 <body>
-  <h1>Claude-Bridge MCP 本机管理面板</h1>
-  <div class="hint">仅限本机 (127.0.0.1) 访问，任何公网隧道流量均被强制拦截 (403)。所有配置与日志均保存在 .exe 同级目录：<code>{{.BaseDir}}</code></div>
+  <h1>Claude-Bridge MCP 本机配置台</h1>
+  <div class="hint">仅限本机 (127.0.0.1) 访问，公网隧道流量全部强制拦截 (403)。所有配置与日志保存在 .exe 同级目录：<code>{{.BaseDir}}</code></div>
 
   {{if .Flash}}<div class="msg">{{.Flash}}</div>{{end}}
 
   <div class="card">
     <h2>1. Gemini 配对信息 (OAuth 2.1)</h2>
     <div>本机 6 位配对码：<span class="pin">{{.PIN}}</span> &nbsp;（当前有效授权设备/刷新令牌数：<b>{{.TokenCount}}</b>）</div>
-    <p style="font-size:13px;color:#94a3b8;margin:10px 0 6px;">在 Gemini 网页版打开 <b>设置 → 已连接的应用 (Connectors) → + 自定义 (+ Custom)</b>，填入您的 HTTPS 隧道地址 + <code>/mcp</code>（Client ID 与 Secret 留空），点击下一步并输入上方 6 位配对码即可。</p>
+    <p style="font-size:13px;color:#94a3b8;margin:10px 0 6px;">在 Gemini 网页版打开 <b>自定义 → 关联应用 (Connected Apps) → + 自定义</b>，填入您的 HTTPS 隧道地址 + <code>/mcp</code>（Client ID 与 Secret 留空），点击下一步并输入上方 6 位配对码即可。</p>
     <form method="POST" action="/admin" style="display:inline">
       <input type="hidden" name="action" value="rotate_pin">
       <button class="btn" type="submit">刷新配对码</button>
@@ -49,35 +49,31 @@ var adminPageTmpl = template.Must(template.New("admin").Parse(`<!DOCTYPE html>
   </div>
 
   <div class="card">
-    <h2>2. 待处理的越界审批请求 ({{len .PendingTickets}})</h2>
-    {{if .PendingTickets}}
-      {{range .PendingTickets}}
-      <div class="ticket">
-        <div><b>[{{.ID}}] 操作：</b>{{.Operation}}</div>
-        <div><b>目标：</b><code>{{.Target}}</code></div>
-        <div><b>原因：</b>{{.Reason}}</div>
-        <form method="POST" action="/admin" style="display:inline">
-          <input type="hidden" name="action" value="approve_ticket">
-          <input type="hidden" name="ticket_id" value="{{.ID}}">
-          <button class="btn btn-ok" type="submit">允许本次执行</button>
-        </form>
-        <form method="POST" action="/admin" style="display:inline">
-          <input type="hidden" name="action" value="deny_ticket">
-          <input type="hidden" name="ticket_id" value="{{.ID}}">
-          <button class="btn btn-danger" type="submit">拒绝</button>
-        </form>
-      </div>
-      {{end}}
-    {{else}}
-      <div style="color:#64748b;font-size:13px;">当前没有等待确认的工作区外操作。</div>
-    {{end}}
+    <h2>2. Google Gemini 平台端审批分组（无需 Windows 本机弹窗）</h2>
+    <p style="font-size:13px;color:#94a3b8;margin:0 0 10px;">本网关通过 MCP 标准注解（<code>readOnlyHint</code> / <code>destructiveHint</code>）直接对接 Gemini <b>关联应用 → 可执行的操作</b> 权限面板：</p>
+    <div style="margin-bottom:10px;font-size:13px;">
+      <b>工作目录内免确认组（Gemini 端设为「允许」，越界由服务端硬拦截）：</b><br>
+      <span class="tag tag-allow">env_bootstrap</span>
+      <span class="tag tag-allow">workspace_fs</span>
+      <span class="tag tag-allow">workspace_shell</span>
+      <span class="tag tag-allow">skill_hub</span>
+      <span class="tag tag-allow">sub_mcp</span>
+      <span class="tag tag-allow">batch_run</span>
+    </div>
+    <div style="font-size:13px;">
+      <b>工作目录外越界审批组（Gemini 端保持「始终询问」，在聊天框原生弹窗确认）：</b><br>
+      <span class="tag tag-ask">external_fs</span>
+      <span class="tag tag-ask">external_shell</span>
+      <span class="tag tag-ask">external_sub_mcp</span>
+      <span class="tag tag-ask">workspace_switch</span>
+    </div>
   </div>
 
   <div class="card">
     <h2>3. 工作目录与连接设置 (自动写入同目录 config.json)</h2>
     <form method="POST" action="/admin">
       <input type="hidden" name="action" value="save_config">
-      <label>安全工作目录 (workspace_dir) —— 此目录内一切操作免确认自动执行，目录外操作强制审批：</label>
+      <label>免确认安全工作目录 (workspace_dir) —— 目录内走「允许」自动执行，目录外强制走 Gemini 端「始终询问」审批：</label>
       <input type="text" name="workspace_dir" value="{{.Config.WorkspaceDir}}" required>
       <label>公网 HTTPS 隧道根地址 (public_url，可选；留空则自动根据转发头识别，例如 https://mcp.yourdomain.com)：</label>
       <input type="text" name="public_url" value="{{.Config.PublicURL}}" placeholder="留空自动识别">
@@ -106,7 +102,6 @@ func HandleLocalAdmin(
 	paths *AppPaths,
 	cfgMgr *ConfigManager,
 	oauth *OAuthServer,
-	guard *WorkspaceGuard,
 	hub *ClaudeHub,
 	submcp *SubMCPManager,
 ) http.HandlerFunc {
@@ -126,16 +121,6 @@ func HandleLocalAdmin(
 			case "revoke_tokens":
 				oauth.RevokeAllTokens()
 				flash = "已吊销所有已连接设备的授权令牌。"
-			case "approve_ticket":
-				id := strings.TrimSpace(r.FormValue("ticket_id"))
-				if guard.ResolveTicket(id, true) {
-					flash = "已批准越界操作请求: " + id
-				}
-			case "deny_ticket":
-				id := strings.TrimSpace(r.FormValue("ticket_id"))
-				if guard.ResolveTicket(id, false) {
-					flash = "已拒绝越界操作请求: " + id
-				}
 			case "save_config":
 				cur := cfgMgr.Get()
 				if ws := strings.TrimSpace(r.FormValue("workspace_dir")); ws != "" {
@@ -153,15 +138,14 @@ func HandleLocalAdmin(
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = adminPageTmpl.Execute(w, map[string]any{
-			"BaseDir":        paths.BaseDir,
-			"Flash":          flash,
-			"PIN":            oauth.PairingPIN(),
-			"TokenCount":     oauth.ActiveTokenCount(),
-			"PendingTickets": guard.ListPendingTickets(),
-			"Config":         cfgMgr.Get(),
-			"Skills":         hub.ScanSkills(),
-			"Plugins":        hub.ScanPlugins(),
-			"SubMCPs":        submcp.ListServersSummary(),
+			"BaseDir":    paths.BaseDir,
+			"Flash":      flash,
+			"PIN":        oauth.PairingPIN(),
+			"TokenCount": oauth.ActiveTokenCount(),
+			"Config":     cfgMgr.Get(),
+			"Skills":     hub.ScanSkills(),
+			"Plugins":    hub.ScanPlugins(),
+			"SubMCPs":    submcp.ListServersSummary(),
 		})
 	}
 }

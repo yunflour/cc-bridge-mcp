@@ -19,8 +19,14 @@ type Config struct {
 	IsolateTempDir          bool   `json:"isolate_temp_dir"`
 	StaticPairingPIN        string `json:"static_pairing_pin"`
 	CommandTimeoutSec       int    `json:"command_timeout_sec"`
-	ApprovalSyncWaitSec     int    `json:"approval_sync_wait_sec"`
-	ApprovalTTLSec          int    `json:"approval_ttl_sec"`
+	WorkspaceReadOnlyHint   *bool  `json:"workspace_readonly_hint,omitempty"`
+}
+
+func (c Config) UseWorkspaceReadOnlyHint() bool {
+	if c.WorkspaceReadOnlyHint == nil {
+		return true
+	}
+	return *c.WorkspaceReadOnlyHint
 }
 
 // AppPaths anchors every generated file to BaseDir (the directory of the .exe)
@@ -70,6 +76,7 @@ type ConfigManager struct {
 
 func LoadOrInitConfig(paths *AppPaths) (*ConfigManager, bool, error) {
 	defaultWorkspace := filepath.Join(paths.BaseDir, "workspace")
+	defaultROHint := true
 	def := Config{
 		ListenAddr:              "127.0.0.1:8765",
 		PublicURL:               "",
@@ -79,8 +86,7 @@ func LoadOrInitConfig(paths *AppPaths) (*ConfigManager, bool, error) {
 		IsolateTempDir:          true,
 		StaticPairingPIN:        "",
 		CommandTimeoutSec:       120,
-		ApprovalSyncWaitSec:     24,
-		ApprovalTTLSec:          300,
+		WorkspaceReadOnlyHint:   &defaultROHint,
 	}
 
 	cm := &ConfigManager{
@@ -114,11 +120,9 @@ func LoadOrInitConfig(paths *AppPaths) (*ConfigManager, bool, error) {
 		if loaded.CommandTimeoutSec <= 0 {
 			loaded.CommandTimeoutSec = def.CommandTimeoutSec
 		}
-		if loaded.ApprovalSyncWaitSec <= 0 {
-			loaded.ApprovalSyncWaitSec = def.ApprovalSyncWaitSec
-		}
-		if loaded.ApprovalTTLSec <= 0 {
-			loaded.ApprovalTTLSec = def.ApprovalTTLSec
+		if loaded.WorkspaceReadOnlyHint == nil {
+			ro := true
+			loaded.WorkspaceReadOnlyHint = &ro
 		}
 		cm.cfg = loaded
 	}
@@ -139,6 +143,10 @@ func (cm *ConfigManager) Save(next Config) error {
 		next.WorkspaceDir = filepath.Join(cm.paths.BaseDir, next.WorkspaceDir)
 	}
 	next.WorkspaceDir = filepath.Clean(next.WorkspaceDir)
+	if next.WorkspaceReadOnlyHint == nil {
+		ro := true
+		next.WorkspaceReadOnlyHint = &ro
+	}
 
 	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
@@ -202,7 +210,7 @@ type AuditRecord struct {
 	Tool          string `json:"tool"`
 	TargetSummary string `json:"target_summary"`
 	InsideWorkdir bool   `json:"inside_workdir"`
-	ApprovalState string `json:"approval_state"` // "auto_workspace", "approved", "denied", "pending"
+	ApprovalState string `json:"approval_state"` // "auto_workspace", "gemini_approved", "blocked_redirect_to_external"
 	Error         string `json:"error,omitempty"`
 }
 

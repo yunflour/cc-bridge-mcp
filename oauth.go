@@ -21,9 +21,9 @@ import (
 
 // PersistedAuthState stores DCR clients and SHA-256 hashed tokens in BaseDir/auth.json.
 type PersistedAuthState struct {
-	Clients       map[string]OAuthClient  `json:"clients"`
-	AccessTokens  map[string]StoredToken  `json:"access_tokens"`  // key = sha256(token)
-	RefreshTokens map[string]StoredToken  `json:"refresh_tokens"` // key = sha256(token)
+	Clients       map[string]OAuthClient `json:"clients"`
+	AccessTokens  map[string]StoredToken `json:"access_tokens"`  // key = sha256(token)
+	RefreshTokens map[string]StoredToken `json:"refresh_tokens"` // key = sha256(token)
 }
 
 type OAuthClient struct {
@@ -154,7 +154,6 @@ func (s *OAuthServer) ActiveTokenCount() int {
 }
 
 func (s *OAuthServer) saveStateLocked() error {
-	// Prune expired access tokens before writing
 	now := time.Now().Unix()
 	for k, v := range s.state.AccessTokens {
 		if v.ExpiresAt > 0 && v.ExpiresAt < now {
@@ -189,7 +188,6 @@ func (s *OAuthServer) PublicBaseURL(r *http.Request) string {
 	if host == "" {
 		host = r.Host
 	}
-	// Tunnels like cloudflared / ngrok / tailscale funnel terminate HTTPS externally
 	if proto == "http" && !isLoopbackHost(host) {
 		proto = "https"
 	}
@@ -395,7 +393,7 @@ var pairingPageTmpl = template.Must(template.New("pair").Parse(`<!DOCTYPE html>
   <div class="card">
     <h1>Claude-Bridge MCP 安全配对</h1>
     <p class="sub">Gemini 正在请求连接您的本机开发环境。请查看电脑上运行的 <b>claude-bridge-mcp.exe</b> 控制台窗口，输入显示的 6 位配对码完成绑定。</p>
-    <div class="ws-box"><b>当前免确认工作区：</b><br>{{.Workspace}}<br><span style="color:#64748b">（工作区内自动放行；工作区外任何操作均需本机弹窗审批）</span></div>
+    <div class="ws-box"><b>当前免确认工作区：</b><br>{{.Workspace}}<br><span style="color:#64748b">（工作区内自动放行；工作区外操作由 Google Gemini 聊天界面原生弹窗审批）</span></div>
     {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
     <form method="POST" action="/authorize">
       <input type="hidden" name="client_id" value="{{.ClientID}}">
@@ -438,7 +436,6 @@ func (s *OAuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate redirectURI if client was registered via DCR; if unknown static clientId, still enforce HTTPS/loopback
 	s.mu.Lock()
 	regClient, knownClient := s.state.Clients[clientID]
 	s.mu.Unlock()
@@ -570,7 +567,6 @@ func (s *OAuthServer) HandleToken(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "redirect_uri mismatch"})
 			return
 		}
-		// Enforce PKCE S256 whenever challenge was supplied
 		if ac.CodeChallenge != "" {
 			if verifier == "" {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "code_verifier required"})
@@ -650,7 +646,7 @@ func (s *OAuthServer) HandleToken(w http.ResponseWriter, r *http.Request) {
 			"access_token":  accessToken,
 			"token_type":    "Bearer",
 			"expires_in":    expiresIn,
-			"refresh_token": rt, // Echo exact refresh_token so Gemini never disconnects
+			"refresh_token": rt,
 			"scope":         storedRT.Scope,
 		})
 

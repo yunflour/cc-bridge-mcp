@@ -12,10 +12,12 @@ import (
 const gatewayInstructions = `You are connected to the user's local Claude Code development environment via Claude-Bridge MCP.
 Operating Rules:
 1. Session Start: Call env_bootstrap once at the beginning of a coding task to load local CLAUDE.md instructions, rules, private skill summaries, plugins, and available sub-MCP servers.
-2. Save Quota: Prefer batch_run whenever performing multiple consecutive reads, searches, git checks, or sub-MCP calls so they complete in 1 turn instead of many separate turns.
-3. Private Skills & Plugins: env_bootstrap and skill_hub(action="list") only show skill names and descriptions. Call skill_hub(action="load", skill_name=...) only for the specific skill relevant to the user's request, or call skill_hub(action="run_script") to run helper scripts locally.
+2. Save Quota: Prefer batch_run whenever performing multiple consecutive workspace reads, edits, searches, git checks, or sub-MCP calls so they complete in 1 turn instead of many separate turns.
+3. Private Skills & Plugins: env_bootstrap and skill_hub(action="list") only show skill names and descriptions. Call skill_hub(action="load", skill_name=...) only for the specific skill relevant to the user's request, or call skill_hub(action="run_script") to run helper scripts inside workspace_dir.
 4. Nested Sub-MCPs: Use sub_mcp(action="list_tools") and sub_mcp(action="call_tool") to invoke any MCP server installed in the user's Claude Code setup.
-5. Workspace Permission Boundary: Operations strictly inside workspace_dir execute immediately without confirmation. Any file, path, or command touching outside workspace_dir triggers a local approval dialog on the user's PC; if status is PENDING_USER_APPROVAL, ask the user to click Approve on their PC and then check approval_status.`
+5. Gemini-Native Permission Boundary:
+   - Inside workspace_dir: Always use workspace_fs, workspace_shell, skill_hub, sub_mcp, and batch_run. They execute immediately with zero confirmation prompts, and the server strictly blocks them from touching anything outside workspace_dir.
+   - Outside workspace_dir (or switching workspace_dir): Whenever a file path, command, script argument, or sub-MCP call touches anything outside workspace_dir, call external_fs, external_shell, external_sub_mcp, or workspace_switch directly. Google Gemini's platform UI will natively prompt the user for confirmation before executing.`
 
 type JSONRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -71,13 +73,10 @@ func (h *MCPHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case http.MethodDelete:
-		// Stateless session termination acknowledgement
 		w.WriteHeader(http.StatusNoContent)
 		return
 
 	case http.MethodGet:
-		// Streamable HTTP spec: servers that do not push unsolicited server->client SSE events
-		// return 405 Method Not Allowed on GET /mcp, which tells Gemini to use standard POST request/response.
 		w.Header().Set("Allow", "POST, DELETE, HEAD, OPTIONS")
 		http.Error(w, "Stateless Streamable HTTP endpoint: use POST for JSON-RPC", http.StatusMethodNotAllowed)
 		return
@@ -111,14 +110,12 @@ func (h *MCPHTTPHandler) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Echo or assign stateless session ID so client restarts never invalidate sessions
 	sid := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
 	if sid == "" {
 		sid = "sess_" + randomTokenHex(12)
 	}
 	w.Header().Set("Mcp-Session-Id", sid)
 
-	// Support JSON-RPC Batch Array
 	if trimmed[0] == '[' {
 		var batch []JSONRPCRequest
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
@@ -190,7 +187,7 @@ func (h *MCPHTTPHandler) processSingle(ctx context.Context, req JSONRPCRequest) 
 				},
 				"serverInfo": map[string]string{
 					"name":    "claude-bridge-mcp",
-					"version": "1.0.0",
+					"version": "1.1.0",
 				},
 				"instructions": gatewayInstructions,
 			},

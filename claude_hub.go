@@ -155,13 +155,13 @@ func (h *ClaudeHub) LoadEnvironmentPrompts() (map[string]any, error) {
 	plugins := h.ScanPlugins()
 
 	return map[string]any{
-		"workspace_dir":       wsReal,
-		"prompt_documents":    sections,
-		"skills_count":        len(skills),
-		"skills_index":        skills,
-		"plugins_count":       len(plugins),
-		"plugins":             plugins,
-		"permission_policy":   "工作目录内操作自动放行（0 确认）；涉及工作目录外任何路径或系统命令自动弹出本机审批窗口。",
+		"workspace_dir":     wsReal,
+		"prompt_documents":  sections,
+		"skills_count":      len(skills),
+		"skills_index":      skills,
+		"plugins_count":     len(plugins),
+		"plugins":           plugins,
+		"permission_policy": "工作目录内通过 workspace_fs / workspace_shell / skill_hub / sub_mcp / batch_run 免确认自动放行；涉及工作目录外任何路径或切换工作目录必须调用 external_fs / external_shell / external_sub_mcp / workspace_switch，由 Google Gemini 聊天界面直接弹出原生审批框确认。",
 	}, nil
 }
 

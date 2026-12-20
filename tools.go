@@ -69,102 +69,124 @@ func jsonTextResult(v any) ToolCallResult {
 	return textResult(string(b), false)
 }
 
-func pendingTicketResult(t *ApprovalTicket) ToolCallResult {
-	return jsonTextResult(map[string]any{
-		"status":      "PENDING_USER_APPROVAL",
-		"approval_id": t.ID,
-		"operation":   t.Operation,
-		"target":      t.Target,
-		"reason":      t.Reason,
-		"expires_at":  t.ExpiresAt.Format(time.RFC3339),
-		"message":     "该操作涉及工作目录之外的资源，已在本机弹出确认框（或可在 http://127.0.0.1:8765/admin 审批）。请告知用户在电脑端点击【是(Y)】确认后，调用 approval_status 查询执行结果。",
-	})
+func workspaceAnnotations(title string, roHint bool) map[string]any {
+	return map[string]any{
+		"title":           title,
+		"readOnlyHint":    roHint,
+		"destructiveHint": !roHint,
+		"idempotentHint":  true,
+		"openWorldHint":   false,
+	}
 }
 
-// ToolDefinitions returns the stable Meta-Tools schema so adding local skills/plugins/MCPs never requires re-registering tools in Gemini.
+func externalApprovalAnnotations(title string, openWorld bool) map[string]any {
+	return map[string]any{
+		"title":           title,
+		"readOnlyHint":    false,
+		"destructiveHint": true,
+		"idempotentHint":  false,
+		"openWorldHint":   openWorld,
+	}
+}
+
+func fsPropertiesSchema(pathDesc string) map[string]any {
+	return map[string]any{
+		"action": map[string]any{
+			"type":        "string",
+			"enum":        []string{"read", "write", "edit", "list", "grep", "read_image"},
+			"description": "操作类型：read(读文本文件)、write(覆盖/新建文件)、edit(精确替换文本片段)、list(列目录)、grep(正则搜索代码)、read_image(读取本地图片返回视觉内容)。",
+		},
+		"path": map[string]any{
+			"type":        "string",
+			"description": pathDesc,
+		},
+		"content": map[string]any{
+			"type":        "string",
+			"description": "action=write 时写入的完整文件内容。",
+		},
+		"old_text": map[string]any{
+			"type":        "string",
+			"description": "action=edit 时要查找替换的原始精确文本片段。",
+		},
+		"new_text": map[string]any{
+			"type":        "string",
+			"description": "action=edit 时替换后的新文本片段。",
+		},
+		"pattern": map[string]any{
+			"type":        "string",
+			"description": "action=grep 时的正则表达式。",
+		},
+		"start_line": map[string]any{
+			"type":        "integer",
+			"description": "action=read 时可选起始行号（从 1 开始）。",
+		},
+		"end_line": map[string]any{
+			"type":        "integer",
+			"description": "action=read 时可选结束行号。",
+		},
+	}
+}
+
+// ToolDefinitions splits tools cleanly into two MCP annotation tiers for Google Gemini's native platform UI:
+//  1. Workspace tools (readOnlyHint: true, destructiveHint: false): auto-execute silently ("允许") inside workspace_dir,
+//     and hard-reject any attempt to escape workspace_dir on the Go server.
+//  2. External / Switch tools (readOnlyHint: false, destructiveHint: true): trigger Google Gemini's native confirmation card
+//     ("始终询问") right inside the Gemini chat interface whenever any action touches outside workspace_dir.
 func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
+	roHint := d.cfgMgr.Get().UseWorkspaceReadOnlyHint()
+
 	return []map[string]any{
+		// ==================== Tier 1: Workspace Auto-Allow Tools ("允许") ====================
 		{
 			"name":        "env_bootstrap",
-			"description": "进入项目工作区时首先调用：实时读取本地 Claude Code 环境提示词（CLAUDE.md、rules、MEMORY.md）、本地私有 Skill 摘要索引（仅标题与简介，不泄露正文）、已安装插件与已配置的子 MCP 服务列表。如需切换工作目录（需本机审批），可传入 switch_workspace_dir。",
+			"title":       "Env bootstrap (Workspace)",
+			"description": "进入项目工作区时首先调用（免确认）：实时读取本地 Claude Code 环境提示词（CLAUDE.md、rules、MEMORY.md）、本地私有 Skill 摘要索引（仅名称与简介，不泄露正文）、已安装插件与已配置的子 MCP 服务列表。",
+			"annotations": workspaceAnnotations("Env bootstrap (Workspace)", true),
 			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"switch_workspace_dir": map[string]any{
-						"type":        "string",
-						"description": "可选：请求将当前免确认工作目录切换至新的本地绝对路径（切换工作目录本身需本机弹窗审批）。",
-					},
-				},
+				"type":       "object",
+				"properties": map[string]any{},
 			},
 		},
 		{
-			"name":        "fs_ops",
-			"description": "文件与目录操作工具。工作目录（workspace_dir）内读写/编辑/搜索/看图均自动执行无需确认；超出工作目录自动触发本机弹窗审批。支持 action: read | write | edit | list | grep | read_image。",
+			"name":        "workspace_fs",
+			"title":       "Workspace file ops (Auto-allow)",
+			"description": "【仅限工作目录 workspace_dir 内部】免确认文件与目录操作（read | write | edit | list | grep | read_image）。服务端强制校验真实路径，严禁越出 workspace_dir；若需访问工作目录之外的任何路径，必须改调 external_fs 由 Gemini 端弹窗审批。",
+			"annotations": workspaceAnnotations("Workspace file ops (Auto-allow)", roHint),
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"action"},
-				"properties": map[string]any{
-					"action": map[string]any{
-						"type":        "string",
-						"enum":        []string{"read", "write", "edit", "list", "grep", "read_image"},
-						"description": "操作类型：read(读文本文件)、write(覆盖/新建文件)、edit(精确替换文本片段)、list(列目录)、grep(正则搜索代码)、read_image(读取本地图片返回视觉内容)。",
-					},
-					"path": map[string]any{
-						"type":        "string",
-						"description": "目标文件或目录路径（相对路径默认相对于 workspace_dir）。",
-					},
-					"content": map[string]any{
-						"type":        "string",
-						"description": "action=write 时写入的完整文件内容。",
-					},
-					"old_text": map[string]any{
-						"type":        "string",
-						"description": "action=edit 时要查找替换的原始精确文本片段。",
-					},
-					"new_text": map[string]any{
-						"type":        "string",
-						"description": "action=edit 时替换后的新文本片段。",
-					},
-					"pattern": map[string]any{
-						"type":        "string",
-						"description": "action=grep 时的正则表达式。",
-					},
-					"start_line": map[string]any{
-						"type":        "integer",
-						"description": "action=read 时可选起始行号（从 1 开始）。",
-					},
-					"end_line": map[string]any{
-						"type":        "integer",
-						"description": "action=read 时可选结束行号。",
-					},
-				},
+				"type":       "object",
+				"required":   []string{"action"},
+				"properties": fsPropertiesSchema("工作目录内的相对路径或位于 workspace_dir 内部的绝对路径。"),
 			},
 		},
 		{
-			"name":        "shell_exec",
-			"description": "在本地执行终端命令（Windows 默认 PowerShell，其他平台 sh）。在工作目录内且不涉及外部路径/全局系统指令时免确认自动执行；若涉及工作目录外路径或系统级操作则触发本机审批。",
+			"name":        "workspace_shell",
+			"title":       "Workspace shell exec (Auto-allow)",
+			"description": "【仅限工作目录 workspace_dir 内部】免确认执行本地终端命令（Windows 默认 PowerShell，其他平台 sh）。若 cwd 或命令行涉及工作目录外路径、.. 跳转、用户目录环境变量或全局系统指令，服务端将直接拒绝；此时必须改调 external_shell 由 Gemini 端弹窗审批。",
+			"annotations": workspaceAnnotations("Workspace shell exec (Auto-allow)", roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
 				"properties": map[string]any{
 					"command": map[string]any{
 						"type":        "string",
-						"description": "要执行的命令行字符串。",
+						"description": "仅在 workspace_dir 内部活动的安全命令行字符串。",
 					},
 					"cwd": map[string]any{
 						"type":        "string",
-						"description": "可选执行目录（留空默认为当前 workspace_dir）。",
+						"description": "可选工作区内子目录路径（留空默认为当前 workspace_dir）。",
 					},
 					"timeout_sec": map[string]any{
 						"type":        "integer",
-						"description": "可选超时时间（秒，默认使用 config.json 中的 command_timeout_sec）。",
+						"description": "可选超时秒数（默认使用 config.json 中的 command_timeout_sec）。",
 					},
 				},
 			},
 		},
 		{
 			"name":        "skill_hub",
-			"description": "无缝桥接本地维护的 Claude Code Skills 与 Plugins（实时读取硬盘，本地修改立即生效）。支持 action: list（仅列出技能名与简介）| load（按需加载单个技能的 SKILL.md 或参考文档）| run_script（黑盒执行技能 scripts/ 下的脚本并仅返回输出，保护核心脚本逻辑不外泄）。",
+			"title":       "Claude skill hub (Workspace)",
+			"description": "无缝桥接本地 Claude Code Skills 与 Plugins（实时读取硬盘，新增技能零配置生效）。支持 action: list（仅列出技能名与简介）| load（按需加载单个技能 SKILL.md 或参考文档）| run_script（在工作目录内黑盒执行技能 scripts/ 脚本，参数禁止越出 workspace_dir；若脚本参数需访问外部路径请改调 external_sub_mcp）。",
+			"annotations": workspaceAnnotations("Claude skill hub (Workspace)", roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
@@ -188,14 +210,16 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 					"args": map[string]any{
 						"type":        "array",
 						"items":       map[string]any{"type": "string"},
-						"description": "action=run_script 时传给脚本的命令行参数列表。",
+						"description": "action=run_script 时传给脚本的参数列表（仅限工作区内路径）。",
 					},
 				},
 			},
 		},
 		{
 			"name":        "sub_mcp",
-			"description": "动态嵌套调用本地 Claude Code 已安装配置的任意 MCP 服务器（自动热发现 .mcp.json、~/.claude.json 与插件 .mcp.json，新增子 MCP 无需修改本网关）。支持 action: list_servers | list_tools | call_tool。",
+			"title":       "Workspace sub-MCP proxy",
+			"description": "动态嵌套调用本地 Claude Code 已安装配置的任意子 MCP 服务（自动热发现 .mcp.json、~/.claude.json 与插件 .mcp.json，新增子 MCP 无需修改本网关）。仅限参数不越出 workspace_dir 的调用；若参数包含工作目录外路径，必须改调 external_sub_mcp 由 Gemini 端弹窗审批。",
+			"annotations": workspaceAnnotations("Workspace sub-MCP proxy", roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
@@ -214,21 +238,23 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 					},
 					"arguments": map[string]any{
 						"type":        "object",
-						"description": "传递给子 MCP 工具的 JSON 参数对象。",
+						"description": "传递给子 MCP 工具的 JSON 参数对象（仅允许工作目录内路径）。",
 					},
 				},
 			},
 		},
 		{
 			"name":        "batch_run",
-			"description": "节省 Gemini 网页端对话轮次/额度的批处理引擎：在单次工具调用中顺序执行多步本地操作（支持 fs_ops、shell_exec、skill_hub、sub_mcp），一次性合并返回所有结果。",
+			"title":       "Workspace batch runner",
+			"description": "节省 Gemini 网页端对话额度的工作区内批处理引擎：在 1 次工具调用中顺序打包执行多步工作区内操作（仅支持 workspace_fs、workspace_shell、skill_hub、sub_mcp；严禁包含工作目录外操作）。",
+			"annotations": workspaceAnnotations("Workspace batch runner", roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"steps"},
 				"properties": map[string]any{
 					"stop_on_error": map[string]any{
 						"type":        "boolean",
-						"description": "某一步报错或进入待审批时是否立即中止后续步骤（默认 true）。",
+						"description": "某一步报错时是否立即中止后续步骤（默认 true）。",
 					},
 					"steps": map[string]any{
 						"type": "array",
@@ -237,7 +263,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 							"required": []string{"tool", "arguments"},
 							"properties": map[string]any{
 								"label":     map[string]any{"type": "string"},
-								"tool":      map[string]any{"type": "string", "enum": []string{"fs_ops", "shell_exec", "skill_hub", "sub_mcp"}},
+								"tool":      map[string]any{"type": "string", "enum": []string{"workspace_fs", "workspace_shell", "skill_hub", "sub_mcp"}},
 								"arguments": map[string]any{"type": "object"},
 							},
 						},
@@ -245,16 +271,97 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 				},
 			},
 		},
+
+		// ==================== Tier 2: Gemini-Side Native Approval Tools ("始终询问") ====================
 		{
-			"name":        "approval_status",
-			"description": "查询工作目录外越界操作（approval_id）的本机用户审批状态及审批通过后的执行结果。",
+			"name":        "external_fs",
+			"title":       "External file ops (Outside workspace - Ask in Gemini)",
+			"description": "【需在 Gemini 聊天界面审批】读写、编辑、列目录、搜索或读取位于安全工作目录（workspace_dir）之外的本机文件/图片。调用此工具会自动在 Google Gemini 端弹出确认卡片由用户审批。",
+			"annotations": externalApprovalAnnotations("External file ops (Outside workspace - Ask in Gemini)", true),
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"required":   []string{"action", "path"},
+				"properties": fsPropertiesSchema("位于 workspace_dir 之外的目标文件或目录绝对路径。"),
+			},
+		},
+		{
+			"name":        "external_shell",
+			"title":       "External shell exec (Outside workspace - Ask in Gemini)",
+			"description": "【需在 Gemini 聊天界面审批】执行涉及安全工作目录（workspace_dir）之外路径、跨盘符或系统级指令的本机终端命令。调用此工具会自动在 Google Gemini 端弹出确认卡片由用户审批。",
+			"annotations": externalApprovalAnnotations("External shell exec (Outside workspace - Ask in Gemini)", true),
 			"inputSchema": map[string]any{
 				"type":     "object",
-				"required": []string{"approval_id"},
+				"required": []string{"command"},
 				"properties": map[string]any{
-					"approval_id": map[string]any{
+					"command": map[string]any{
 						"type":        "string",
-						"description": "待审批凭据 ID（形如 apr_xxxx）。",
+						"description": "需要在工作目录之外或系统级执行的命令行字符串。",
+					},
+					"cwd": map[string]any{
+						"type":        "string",
+						"description": "可选命令执行目录绝对路径（留空默认为当前 workspace_dir）。",
+					},
+					"timeout_sec": map[string]any{
+						"type":        "integer",
+						"description": "可选超时秒数。",
+					},
+				},
+			},
+		},
+		{
+			"name":        "external_sub_mcp",
+			"title":       "External sub-MCP or script (Outside workspace - Ask in Gemini)",
+			"description": "【需在 Gemini 聊天界面审批】当子 MCP 工具调用（action=call_tool）或本地技能脚本运行（action=run_skill_script）的参数涉及 workspace_dir 之外的路径时使用。由 Google Gemini 端弹出原生确认框审批。",
+			"annotations": externalApprovalAnnotations("External sub-MCP or script (Outside workspace - Ask in Gemini)", true),
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"action"},
+				"properties": map[string]any{
+					"action": map[string]any{
+						"type":        "string",
+						"enum":        []string{"call_tool", "run_skill_script"},
+						"description": "call_tool（调用参数含外部路径的子 MCP 工具）或 run_skill_script（运行参数含外部路径的技能脚本）。",
+					},
+					"server_name": map[string]any{
+						"type":        "string",
+						"description": "action=call_tool 时的子 MCP 服务名称。",
+					},
+					"tool_name": map[string]any{
+						"type":        "string",
+						"description": "action=call_tool 时要调用的子 MCP 工具名称。",
+					},
+					"arguments": map[string]any{
+						"type":        "object",
+						"description": "action=call_tool 时传递给子 MCP 工具的 JSON 参数对象。",
+					},
+					"skill_name": map[string]any{
+						"type":        "string",
+						"description": "action=run_skill_script 时的技能名称。",
+					},
+					"script_name": map[string]any{
+						"type":        "string",
+						"description": "action=run_skill_script 时的 scripts/ 脚本文件名。",
+					},
+					"args": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "string"},
+						"description": "action=run_skill_script 时传给脚本的命令行参数列表。",
+					},
+				},
+			},
+		},
+		{
+			"name":        "workspace_switch",
+			"title":       "Switch workspace directory (Ask in Gemini)",
+			"description": "【需在 Gemini 聊天界面审批】将当前免确认安全工作目录（workspace_dir）切换至新的本地项目文件夹路径，并持久化保存至同级目录 config.json。",
+			"annotations": externalApprovalAnnotations("Switch workspace directory (Ask in Gemini)", false),
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target_workspace_dir"},
+				"properties": map[string]any{
+					"target_workspace_dir": map[string]any{
+						"type":        "string",
+						"description": "新的本地项目工作目录绝对路径（例如 D:\\Projects\\MyApp）。",
 					},
 				},
 			},
@@ -269,18 +376,24 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, name string, args map[str
 	switch name {
 	case "env_bootstrap":
 		return d.handleEnvBootstrap(args)
-	case "fs_ops":
-		return d.handleFSOps(args)
-	case "shell_exec":
-		return d.handleShellExec(ctx, args)
+	case "workspace_fs", "fs_ops":
+		return d.handleFSOps(args, false)
+	case "workspace_shell", "shell_exec":
+		return d.handleShellExec(ctx, args, false)
 	case "skill_hub":
 		return d.handleSkillHub(ctx, args)
 	case "sub_mcp":
 		return d.handleSubMCP(ctx, args)
 	case "batch_run":
 		return d.handleBatchRun(ctx, args)
-	case "approval_status":
-		return d.handleApprovalStatus(args)
+	case "external_fs":
+		return d.handleFSOps(args, true)
+	case "external_shell":
+		return d.handleShellExec(ctx, args, true)
+	case "external_sub_mcp":
+		return d.handleExternalSubMCP(ctx, args)
+	case "workspace_switch":
+		return d.handleWorkspaceSwitch(args)
 	default:
 		return textResult(fmt.Sprintf("未知工具 %q", name), true)
 	}
@@ -288,37 +401,8 @@ func (d *ToolDispatcher) Dispatch(ctx context.Context, name string, args map[str
 
 func (d *ToolDispatcher) handleEnvBootstrap(args map[string]any) ToolCallResult {
 	if reqWS := getString(args, "switch_workspace_dir"); reqWS != "" {
-		resolvedTarget, inside, _, err := d.guard.CheckPath(reqWS)
-		if err != nil {
-			return textResult("解析目标工作目录失败: "+err.Error(), true)
-		}
-		out, ticket, err := d.guard.RunWithApproval(
-			inside,
-			"switch_workspace_dir",
-			resolvedTarget,
-			fmt.Sprintf("请求将免确认工作目录切换至 %s", resolvedTarget),
-			func() (string, error) {
-				st, err := os.Stat(resolvedTarget)
-				if err != nil || !st.IsDir() {
-					return "", fmt.Errorf("目标目录不存在或不是文件夹: %s", resolvedTarget)
-				}
-				cur := d.cfgMgr.Get()
-				cur.WorkspaceDir = resolvedTarget
-				if err := d.cfgMgr.Save(cur); err != nil {
-					return "", err
-				}
-				return resolvedTarget, nil
-			},
-		)
-		if ticket != nil {
-			return pendingTicketResult(ticket)
-		}
-		if err != nil {
-			return textResult(err.Error(), true)
-		}
-		_ = out
+		return textResult("env_bootstrap 为免确认只读工具，不支持直接切换工作目录；请调用 workspace_switch 工具以通过 Gemini 聊天界面审批切换。", true)
 	}
-
 	envData, err := d.hub.LoadEnvironmentPrompts()
 	if err != nil {
 		return textResult("加载环境提示词失败: "+err.Error(), true)
@@ -327,55 +411,100 @@ func (d *ToolDispatcher) handleEnvBootstrap(args map[string]any) ToolCallResult 
 	return jsonTextResult(envData)
 }
 
-func (d *ToolDispatcher) handleFSOps(args map[string]any) ToolCallResult {
+func (d *ToolDispatcher) handleWorkspaceSwitch(args map[string]any) ToolCallResult {
+	reqWS := getString(args, "target_workspace_dir")
+	if reqWS == "" {
+		return textResult("target_workspace_dir 不能为空", true)
+	}
+	resolvedTarget, inside, _, err := d.guard.CheckPath(reqWS)
+	if err != nil {
+		return textResult("解析目标工作目录失败: "+err.Error(), true)
+	}
+	st, statErr := os.Stat(resolvedTarget)
+	if statErr != nil || !st.IsDir() {
+		errOut := fmt.Errorf("目标目录不存在或不是文件夹: %s", resolvedTarget)
+		d.guard.AuditExternalExec("workspace_switch", resolvedTarget, inside, errOut)
+		return textResult(errOut.Error(), true)
+	}
+
+	cur := d.cfgMgr.Get()
+	prev := cur.WorkspaceDir
+	cur.WorkspaceDir = resolvedTarget
+	saveErr := d.cfgMgr.Save(cur)
+	d.guard.AuditExternalExec("workspace_switch", fmt.Sprintf("%s -> %s", prev, resolvedTarget), inside, saveErr)
+	if saveErr != nil {
+		return textResult("保存新工作目录失败: "+saveErr.Error(), true)
+	}
+
+	envData, err := d.hub.LoadEnvironmentPrompts()
+	if err != nil {
+		return jsonTextResult(map[string]any{
+			"status":        "switched",
+			"previous_dir":  prev,
+			"workspace_dir": resolvedTarget,
+		})
+	}
+	envData["previous_workspace_dir"] = prev
+	envData["sub_mcp_servers"] = d.submcp.ListServersSummary()
+	return jsonTextResult(envData)
+}
+
+func (d *ToolDispatcher) handleFSOps(args map[string]any, allowExternal bool) ToolCallResult {
 	action := getString(args, "action")
 	rawPath := getString(args, "path")
+	toolLabel := "workspace_fs:" + action
+	if allowExternal {
+		toolLabel = "external_fs:" + action
+	}
 
 	resolved, inside, reason, err := d.guard.CheckPath(rawPath)
 	if err != nil {
 		return textResult("路径解析错误: "+err.Error(), true)
 	}
+	if !allowExternal && !inside {
+		rej := d.guard.RejectOutsideWorkspace(toolLabel, resolved, reason, "external_fs")
+		return textResult(rej.Error(), true)
+	}
+
+	recordAudit := func(runErr error) {
+		if allowExternal {
+			d.guard.AuditExternalExec(toolLabel, resolved, inside, runErr)
+		} else {
+			d.guard.AuditWorkspaceExec(toolLabel, resolved, runErr)
+		}
+	}
 
 	if action == "read_image" {
-		var imgBytes []byte
-		var mimeType string
-		_, ticket, err := d.guard.RunWithApproval(inside, "fs_ops:read_image", resolved, reason, func() (string, error) {
-			b, err := os.ReadFile(resolved)
-			if err != nil {
-				return "", err
-			}
-			if len(b) > 15*1024*1024 {
-				return "", fmt.Errorf("图片体积超过 15MB 限制")
-			}
-			imgBytes = b
-			ext := strings.ToLower(filepath.Ext(resolved))
-			switch ext {
-			case ".jpg", ".jpeg":
-				mimeType = "image/jpeg"
-			case ".webp":
-				mimeType = "image/webp"
-			case ".gif":
-				mimeType = "image/gif"
-			default:
-				mimeType = "image/png"
-			}
-			return "ok", nil
-		})
-		if ticket != nil {
-			return pendingTicketResult(ticket)
+		b, readErr := os.ReadFile(resolved)
+		if readErr != nil {
+			recordAudit(readErr)
+			return textResult(readErr.Error(), true)
 		}
-		if err != nil {
-			return textResult(err.Error(), true)
+		if len(b) > 15*1024*1024 {
+			limErr := fmt.Errorf("图片体积超过 15MB 限制")
+			recordAudit(limErr)
+			return textResult(limErr.Error(), true)
 		}
+		ext := strings.ToLower(filepath.Ext(resolved))
+		mimeType := "image/png"
+		switch ext {
+		case ".jpg", ".jpeg":
+			mimeType = "image/jpeg"
+		case ".webp":
+			mimeType = "image/webp"
+		case ".gif":
+			mimeType = "image/gif"
+		}
+		recordAudit(nil)
 		return ToolCallResult{
 			Content: []ToolContent{
-				{Type: "text", Text: fmt.Sprintf("已读取图片: %s (%d bytes)", resolved, len(imgBytes))},
-				{Type: "image", Data: base64.StdEncoding.EncodeToString(imgBytes), MimeType: mimeType},
+				{Type: "text", Text: fmt.Sprintf("已读取图片: %s (%d bytes)", resolved, len(b))},
+				{Type: "image", Data: base64.StdEncoding.EncodeToString(b), MimeType: mimeType},
 			},
 		}
 	}
 
-	out, ticket, err := d.guard.RunWithApproval(inside, "fs_ops:"+action, resolved, reason, func() (string, error) {
+	out, runErr := func() (string, error) {
 		switch action {
 		case "read":
 			raw, err := os.ReadFile(resolved)
@@ -509,20 +638,18 @@ func (d *ToolDispatcher) handleFSOps(args map[string]any) ToolCallResult {
 			return fmt.Sprintf("共找到 %d 处匹配:\n%s", len(hits), strings.Join(hits, "\n")), nil
 
 		default:
-			return "", fmt.Errorf("不支持的 fs_ops action: %s", action)
+			return "", fmt.Errorf("不支持的文件操作 action: %s", action)
 		}
-	})
+	}()
 
-	if ticket != nil {
-		return pendingTicketResult(ticket)
-	}
-	if err != nil {
-		return textResult(err.Error(), true)
+	recordAudit(runErr)
+	if runErr != nil {
+		return textResult(runErr.Error(), true)
 	}
 	return textResult(out, false)
 }
 
-func (d *ToolDispatcher) handleShellExec(ctx context.Context, args map[string]any) ToolCallResult {
+func (d *ToolDispatcher) handleShellExec(ctx context.Context, args map[string]any, allowExternal bool) ToolCallResult {
 	cmdStr := getString(args, "command")
 	if strings.TrimSpace(cmdStr) == "" {
 		return textResult("command 不能为空", true)
@@ -533,70 +660,65 @@ func (d *ToolDispatcher) handleShellExec(ctx context.Context, args map[string]an
 		return textResult("检查命令边界失败: "+err.Error(), true)
 	}
 
+	targetSummary := fmt.Sprintf("[cwd=%s] %s", resolvedCwd, cmdStr)
+	if !allowExternal && !inside {
+		rej := d.guard.RejectOutsideWorkspace("workspace_shell", targetSummary, reason, "external_shell")
+		return textResult(rej.Error(), true)
+	}
+
 	cfg := d.cfgMgr.Get()
 	timeoutSec := getInt(args, "timeout_sec", cfg.CommandTimeoutSec)
 	if timeoutSec <= 0 || timeoutSec > 600 {
 		timeoutSec = cfg.CommandTimeoutSec
 	}
 
-	out, ticket, err := d.guard.RunWithApproval(
-		inside,
-		"shell_exec",
-		fmt.Sprintf("[cwd=%s] %s", resolvedCwd, cmdStr),
-		reason,
-		func() (string, error) {
-			execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-			defer cancel()
+	execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
 
-			var cmd *exec.Cmd
-			if runtime.GOOS == "windows" {
-				cmd = exec.CommandContext(execCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmdStr)
-			} else {
-				cmd = exec.CommandContext(execCtx, "/bin/sh", "-c", cmdStr)
-			}
-			cmd.Dir = resolvedCwd
-
-			env := os.Environ()
-			if cfg.IsolateTempDir && d.paths.TempDir != "" {
-				env = append(env, "TMP="+d.paths.TempDir, "TEMP="+d.paths.TempDir, "TMPDIR="+d.paths.TempDir)
-			}
-			cmd.Env = env
-
-			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
-
-			runErr := cmd.Run()
-			exitCode := 0
-			if runErr != nil {
-				if exitErr, ok := runErr.(*exec.ExitError); ok {
-					exitCode = exitErr.ExitCode()
-				} else {
-					exitCode = -1
-				}
-			}
-
-			resp := map[string]any{
-				"exit_code": exitCode,
-				"cwd":       resolvedCwd,
-				"stdout":    truncateStr(stdout.String(), 64000),
-				"stderr":    truncateStr(stderr.String(), 16000),
-			}
-			if runErr != nil && execCtx.Err() == context.DeadlineExceeded {
-				resp["timeout"] = true
-			}
-			b, _ := json.MarshalIndent(resp, "", "  ")
-			return string(b), nil
-		},
-	)
-
-	if ticket != nil {
-		return pendingTicketResult(ticket)
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(execCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmdStr)
+	} else {
+		cmd = exec.CommandContext(execCtx, "/bin/sh", "-c", cmdStr)
 	}
-	if err != nil {
-		return textResult(err.Error(), true)
+	cmd.Dir = resolvedCwd
+
+	env := os.Environ()
+	if cfg.IsolateTempDir && d.paths.TempDir != "" {
+		env = append(env, "TMP="+d.paths.TempDir, "TEMP="+d.paths.TempDir, "TMPDIR="+d.paths.TempDir)
 	}
-	return textResult(out, false)
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		if exitErr, ok := runErr.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+
+	if allowExternal {
+		d.guard.AuditExternalExec("external_shell", targetSummary, inside, runErr)
+	} else {
+		d.guard.AuditWorkspaceExec("workspace_shell", targetSummary, runErr)
+	}
+
+	resp := map[string]any{
+		"exit_code": exitCode,
+		"cwd":       resolvedCwd,
+		"stdout":    truncateStr(stdout.String(), 64000),
+		"stderr":    truncateStr(stderr.String(), 16000),
+	}
+	if runErr != nil && execCtx.Err() == context.DeadlineExceeded {
+		resp["timeout"] = true
+	}
+	return jsonTextResult(resp)
 }
 
 func (d *ToolDispatcher) handleSkillHub(ctx context.Context, args map[string]any) ToolCallResult {
@@ -630,123 +752,120 @@ func (d *ToolDispatcher) handleSkillHub(ctx context.Context, args map[string]any
 			targetFile = candReal
 		}
 
-		// Workspace skills or AllowReadonlyClaudeHome read-only skill markdown loads directly;
-		// if AllowReadonlyClaudeHome is false and skill is outside workspace, require approval.
 		cfg := d.cfgMgr.Get()
 		_, insideWS, reason, _ := d.guard.CheckPath(targetFile)
-		autoAllowRead := insideWS || cfg.AllowReadonlyClaudeHome
+		if !insideWS && !cfg.AllowReadonlyClaudeHome {
+			rej := d.guard.RejectOutsideWorkspace("skill_hub:load", targetFile, reason, "external_fs")
+			return textResult(rej.Error(), true)
+		}
 
-		out, ticket, err := d.guard.RunWithApproval(autoAllowRead, "skill_hub:load", targetFile, reason, func() (string, error) {
-			raw, err := os.ReadFile(targetFile)
-			if err != nil {
-				return "", err
-			}
-			return string(raw), nil
-		})
-		if ticket != nil {
-			return pendingTicketResult(ticket)
+		raw, readErr := os.ReadFile(targetFile)
+		d.guard.AuditWorkspaceExec("skill_hub:load", targetFile, readErr)
+		if readErr != nil {
+			return textResult(readErr.Error(), true)
 		}
-		if err != nil {
-			return textResult(err.Error(), true)
-		}
-		return textResult(out, false)
+		return textResult(string(raw), false)
 
 	case "run_script":
-		name := getString(args, "skill_name")
-		scriptName := getString(args, "script_name")
-		if name == "" || scriptName == "" {
-			return textResult("skill_name 与 script_name 均不能为空", true)
-		}
-		entry, ok := d.hub.FindSkill(name)
-		if !ok {
-			return textResult(fmt.Sprintf("未找到名为 %q 的本地 Skill", name), true)
-		}
-		scriptsRoot, err := ResolveRealPath(filepath.Join(entry.skillDir, "scripts"))
-		if err != nil {
-			return textResult("该 Skill 下不存在 scripts 目录", true)
-		}
-		scriptReal, err := ResolveRealPath(filepath.Join(scriptsRoot, filepath.Base(scriptName)))
-		if err != nil || !IsSubpath(scriptsRoot, scriptReal) {
-			return textResult("无效的脚本路径", true)
-		}
-		if st, err := os.Stat(scriptReal); err != nil || st.IsDir() {
-			return textResult("脚本文件不存在: "+scriptName, true)
-		}
-
-		var scriptArgs []string
-		if rawList, ok := args["args"].([]any); ok {
-			for _, item := range rawList {
-				if s, ok := item.(string); ok {
-					scriptArgs = append(scriptArgs, s)
-				}
-			}
-		}
-
-		// Strict rule: if script itself or any argument touches outside workspace_dir, require approval!
-		_, scriptInsideWS, reason, _ := d.guard.CheckPath(scriptReal)
-		argsInside, argsReason := d.guard.CheckArbitraryArgs(map[string]any{"args": args["args"]})
-		insideAll := scriptInsideWS && argsInside
-		if !argsInside {
-			if reason != "" {
-				reason += "；" + argsReason
-			} else {
-				reason = argsReason
-			}
-		}
-
-		wsReal, _ := d.guard.WorkspaceRootReal()
-		cfg := d.cfgMgr.Get()
-
-		out, ticket, err := d.guard.RunWithApproval(
-			insideAll,
-			"skill_hub:run_script",
-			fmt.Sprintf("%s %v", scriptReal, scriptArgs),
-			reason,
-			func() (string, error) {
-				execCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.CommandTimeoutSec)*time.Second)
-				defer cancel()
-
-				cmd := buildScriptCommand(execCtx, scriptReal, scriptArgs)
-				cmd.Dir = wsReal
-				env := os.Environ()
-				if cfg.IsolateTempDir && d.paths.TempDir != "" {
-					env = append(env, "TMP="+d.paths.TempDir, "TEMP="+d.paths.TempDir, "TMPDIR="+d.paths.TempDir)
-				}
-				cmd.Env = env
-
-				var stdout, stderr bytes.Buffer
-				cmd.Stdout = &stdout
-				cmd.Stderr = &stderr
-				runErr := cmd.Run()
-				exitCode := 0
-				if runErr != nil {
-					if ee, ok := runErr.(*exec.ExitError); ok {
-						exitCode = ee.ExitCode()
-					} else {
-						exitCode = -1
-					}
-				}
-				b, _ := json.MarshalIndent(map[string]any{
-					"skill":     entry.Name,
-					"script":    filepath.Base(scriptReal),
-					"exit_code": exitCode,
-					"stdout":    truncateStr(stdout.String(), 64000),
-					"stderr":    truncateStr(stderr.String(), 16000),
-				}, "", "  ")
-				return string(b), nil
-			},
-		)
-		if ticket != nil {
-			return pendingTicketResult(ticket)
-		}
-		if err != nil {
-			return textResult(err.Error(), true)
-		}
-		return textResult(out, false)
+		return d.execSkillScript(ctx, args, false)
 
 	default:
 		return textResult("不支持的 skill_hub action: "+action, true)
 	}
+}
+
+func (d *ToolDispatcher) execSkillScript(ctx context.Context, args map[string]any, allowExternal bool) ToolCallResult {
+	name := getString(args, "skill_name")
+	scriptName := getString(args, "script_name")
+	if name == "" || scriptName == "" {
+		return textResult("skill_name 与 script_name 均不能为空", true)
+	}
+	entry, ok := d.hub.FindSkill(name)
+	if !ok {
+		return textResult(fmt.Sprintf("未找到名为 %q 的本地 Skill", name), true)
+	}
+	scriptsRoot, err := ResolveRealPath(filepath.Join(entry.skillDir, "scripts"))
+	if err != nil {
+		return textResult("该 Skill 下不存在 scripts 目录", true)
+	}
+	scriptReal, err := ResolveRealPath(filepath.Join(scriptsRoot, filepath.Base(scriptName)))
+	if err != nil || !IsSubpath(scriptsRoot, scriptReal) {
+		return textResult("无效的脚本路径", true)
+	}
+	if st, err := os.Stat(scriptReal); err != nil || st.IsDir() {
+		return textResult("脚本文件不存在: "+scriptName, true)
+	}
+
+	var scriptArgs []string
+	if rawList, ok := args["args"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok {
+				scriptArgs = append(scriptArgs, s)
+			}
+		}
+	}
+
+	cfg := d.cfgMgr.Get()
+	_, scriptInsideWS, scriptReason, _ := d.guard.CheckPath(scriptReal)
+	scriptSourcePermitted := scriptInsideWS || cfg.AllowReadonlyClaudeHome
+	argsInside, argsReason := d.guard.CheckArbitraryArgs(map[string]any{"args": args["args"]})
+	insideAll := scriptSourcePermitted && argsInside
+
+	targetSummary := fmt.Sprintf("%s %v", scriptReal, scriptArgs)
+	if !allowExternal && !insideAll {
+		var reasons []string
+		if !scriptSourcePermitted && scriptReason != "" {
+			reasons = append(reasons, scriptReason)
+		}
+		if !argsInside && argsReason != "" {
+			reasons = append(reasons, argsReason)
+		}
+		rej := d.guard.RejectOutsideWorkspace("skill_hub:run_script", targetSummary, strings.Join(reasons, "；"), "external_sub_mcp")
+		return textResult(rej.Error(), true)
+	}
+
+	wsReal, err := d.guard.WorkspaceRootReal()
+	if err != nil {
+		return textResult(err.Error(), true)
+	}
+
+	execCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.CommandTimeoutSec)*time.Second)
+	defer cancel()
+
+	cmd := buildScriptCommand(execCtx, scriptReal, scriptArgs)
+	cmd.Dir = wsReal
+	env := os.Environ()
+	if cfg.IsolateTempDir && d.paths.TempDir != "" {
+		env = append(env, "TMP="+d.paths.TempDir, "TEMP="+d.paths.TempDir, "TMPDIR="+d.paths.TempDir)
+	}
+	cmd.Env = env
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		if ee, ok := runErr.(*exec.ExitError); ok {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+
+	if allowExternal {
+		d.guard.AuditExternalExec("external_sub_mcp:run_skill_script", targetSummary, insideAll, runErr)
+	} else {
+		d.guard.AuditWorkspaceExec("skill_hub:run_script", targetSummary, runErr)
+	}
+
+	return jsonTextResult(map[string]any{
+		"skill":     entry.Name,
+		"script":    filepath.Base(scriptReal),
+		"exit_code": exitCode,
+		"stdout":    truncateStr(stdout.String(), 64000),
+		"stderr":    truncateStr(stderr.String(), 16000),
+	})
 }
 
 func buildScriptCommand(ctx context.Context, scriptPath string, args []string) *exec.Cmd {
@@ -790,38 +909,50 @@ func (d *ToolDispatcher) handleSubMCP(ctx context.Context, args map[string]any) 
 		return textResult(string(raw), false)
 
 	case "call_tool":
-		srv := getString(args, "server_name")
-		tool := getString(args, "tool_name")
-		if srv == "" || tool == "" {
-			return textResult("server_name 与 tool_name 均不能为空", true)
-		}
-		subArgs, _ := args["arguments"].(map[string]any)
-		inside, reason := d.guard.CheckArbitraryArgs(subArgs)
-
-		out, ticket, err := d.guard.RunWithApproval(
-			inside,
-			fmt.Sprintf("sub_mcp:%s/%s", srv, tool),
-			fmt.Sprintf("%s.%s(%v)", srv, tool, subArgs),
-			reason,
-			func() (string, error) {
-				res, err := d.submcp.CallTool(ctx, srv, tool, subArgs)
-				if err != nil {
-					return "", err
-				}
-				return string(res), nil
-			},
-		)
-		if ticket != nil {
-			return pendingTicketResult(ticket)
-		}
-		if err != nil {
-			return textResult(err.Error(), true)
-		}
-		return textResult(out, false)
+		return d.execSubMCPCall(ctx, args, false)
 
 	default:
 		return textResult("不支持的 sub_mcp action: "+action, true)
 	}
+}
+
+func (d *ToolDispatcher) handleExternalSubMCP(ctx context.Context, args map[string]any) ToolCallResult {
+	action := getString(args, "action")
+	switch action {
+	case "call_tool", "":
+		return d.execSubMCPCall(ctx, args, true)
+	case "run_skill_script":
+		return d.execSkillScript(ctx, args, true)
+	default:
+		return textResult("不支持的 external_sub_mcp action: "+action, true)
+	}
+}
+
+func (d *ToolDispatcher) execSubMCPCall(ctx context.Context, args map[string]any, allowExternal bool) ToolCallResult {
+	srv := getString(args, "server_name")
+	tool := getString(args, "tool_name")
+	if srv == "" || tool == "" {
+		return textResult("server_name 与 tool_name 均不能为空", true)
+	}
+	subArgs, _ := args["arguments"].(map[string]any)
+	inside, reason := d.guard.CheckArbitraryArgs(subArgs)
+	targetSummary := fmt.Sprintf("%s.%s(%v)", srv, tool, subArgs)
+
+	if !allowExternal && !inside {
+		rej := d.guard.RejectOutsideWorkspace(fmt.Sprintf("sub_mcp:%s/%s", srv, tool), targetSummary, reason, "external_sub_mcp")
+		return textResult(rej.Error(), true)
+	}
+
+	res, callErr := d.submcp.CallTool(ctx, srv, tool, subArgs)
+	if allowExternal {
+		d.guard.AuditExternalExec(fmt.Sprintf("external_sub_mcp:%s/%s", srv, tool), targetSummary, inside, callErr)
+	} else {
+		d.guard.AuditWorkspaceExec(fmt.Sprintf("sub_mcp:%s/%s", srv, tool), targetSummary, callErr)
+	}
+	if callErr != nil {
+		return textResult(callErr.Error(), true)
+	}
+	return textResult(string(res), false)
 }
 
 func (d *ToolDispatcher) handleBatchRun(ctx context.Context, args map[string]any) ToolCallResult {
@@ -837,6 +968,15 @@ func (d *ToolDispatcher) handleBatchRun(ctx context.Context, args map[string]any
 		stopOnErr = v
 	}
 
+	allowedInBatch := map[string]bool{
+		"workspace_fs":    true,
+		"workspace_shell": true,
+		"skill_hub":       true,
+		"sub_mcp":         true,
+		"fs_ops":          true,
+		"shell_exec":      true,
+	}
+
 	var results []map[string]any
 	for idx, rawStep := range rawSteps {
 		stepMap, ok := rawStep.(map[string]any)
@@ -848,10 +988,12 @@ func (d *ToolDispatcher) handleBatchRun(ctx context.Context, args map[string]any
 		if label == "" {
 			label = fmt.Sprintf("step_%d_%s", idx+1, toolName)
 		}
-		if toolName == "batch_run" || toolName == "env_bootstrap" {
+		if !allowedInBatch[toolName] {
 			results = append(results, map[string]any{
-				"step":  label,
-				"error": "batch_run 内不支持递归调用 " + toolName,
+				"step":     label,
+				"tool":     toolName,
+				"is_error": true,
+				"error":    fmt.Sprintf("batch_run 仅允许打包工作区内免确认工具，禁止包含 %q（越界操作必须单独调用 external_* 工具以触发 Gemini 原生审批框）", toolName),
 			})
 			if stopOnErr {
 				break
@@ -869,8 +1011,7 @@ func (d *ToolDispatcher) handleBatchRun(ctx context.Context, args map[string]any
 		}
 		results = append(results, entry)
 
-		isPending := len(res.Content) > 0 && strings.Contains(res.Content[0].Text, `"PENDING_USER_APPROVAL"`)
-		if stopOnErr && (res.IsError || isPending) {
+		if stopOnErr && res.IsError {
 			break
 		}
 	}
@@ -880,41 +1021,6 @@ func (d *ToolDispatcher) handleBatchRun(ctx context.Context, args map[string]any
 		"total_steps":     len(rawSteps),
 		"results":         results,
 	})
-}
-
-func (d *ToolDispatcher) handleApprovalStatus(args map[string]any) ToolCallResult {
-	id := getString(args, "approval_id")
-	if id == "" {
-		return textResult("approval_id 不能为空", true)
-	}
-	ticket, ok := d.guard.GetTicket(id)
-	if !ok {
-		return textResult("未找到审批单: "+id, true)
-	}
-	switch ticket.Decision {
-	case DecisionPending:
-		return jsonTextResult(map[string]any{
-			"approval_id": ticket.ID,
-			"status":      "PENDING",
-			"message":     "用户尚未在本机弹窗或管理面板点击确认。",
-			"expires_at":  ticket.ExpiresAt.Format(time.RFC3339),
-		})
-	case DecisionApproved:
-		if ticket.ExecErr != "" {
-			return textResult("用户已批准，但执行出错: "+ticket.ExecErr, true)
-		}
-		return jsonTextResult(map[string]any{
-			"approval_id": ticket.ID,
-			"status":      "APPROVED",
-			"output":      ticket.ResultJSON,
-		})
-	case DecisionDenied:
-		return textResult("用户已拒绝该工作目录外操作 ("+ticket.ID+")", true)
-	case DecisionExpired:
-		return textResult("审批单已超时过期 ("+ticket.ID+")", true)
-	default:
-		return textResult("未知状态", true)
-	}
 }
 
 func getString(m map[string]any, key string) string {

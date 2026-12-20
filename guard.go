@@ -1,16 +1,11 @@
 package main
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
-	"sync"
-	"time"
 )
 
 // ResolveRealPath resolves symlinks/junctions even when leaf segments do not exist yet,
@@ -75,48 +70,21 @@ var (
 	globalSysCmdRe = regexp.MustCompile(`(?i)(?:^|[;&|]\s*|\b)(reg(?:\.exe)?\s+(?:add|delete|import|export|save|restore)|schtasks(?:\.exe)?\b|netsh(?:\.exe)?\b|sc(?:\.exe)?\s+(?:create|config|stop|delete)|shutdown(?:\.exe)?\b|restart-computer\b|stop-computer\b|diskpart(?:\.exe)?\b|format(?:\.exe)?\s+[a-z]:)`)
 )
 
-// WorkspaceGuard enforces:
-//   - Inside workspace_dir => immediate auto-execution (0 confirmation)
-//   - Outside workspace_dir => blocks until explicit user approval
+// WorkspaceGuard enforces hard tool-tier isolation so approvals happen natively inside Google Gemini:
+//   - workspace_* tools: strictly jailed inside workspace_dir (0 confirmation in Gemini via readOnlyHint: true).
+//     Any attempt to escape workspace_dir via a workspace_* tool is hard-rejected with an instruction
+//     to call the matching external_* tool instead.
+//   - external_* / workspace_switch tools: carry destructiveHint: true so Google Gemini's chat UI
+//     natively prompts the user for approval before invoking the MCP server.
 type WorkspaceGuard struct {
 	cfgMgr *ConfigManager
 	logger *Logger
-
-	mu        sync.Mutex
-	approvals map[string]*ApprovalTicket
-}
-
-type ApprovalDecision int
-
-const (
-	DecisionPending ApprovalDecision = iota
-	DecisionApproved
-	DecisionDenied
-	DecisionExpired
-)
-
-type ApprovalTicket struct {
-	ID          string           `json:"id"`
-	Operation   string           `json:"operation"`
-	Target      string           `json:"target"`
-	Reason      string           `json:"reason"`
-	Workspace   string           `json:"workspace"`
-	CreatedAt   time.Time        `json:"created_at"`
-	ExpiresAt   time.Time        `json:"expires_at"`
-	Decision    ApprovalDecision `json:"decision"`
-	ResultJSON  string           `json:"result_json,omitempty"`
-	ExecErr     string           `json:"exec_err,omitempty"`
-	Completed   bool             `json:"completed"`
-	decideCh    chan bool
-	decideOnce  sync.Once
-	onApproved  func() (string, error)
 }
 
 func NewWorkspaceGuard(cfgMgr *ConfigManager, logger *Logger) *WorkspaceGuard {
 	return &WorkspaceGuard{
-		cfgMgr:    cfgMgr,
-		logger:    logger,
-		approvals: make(map[string]*ApprovalTicket),
+		cfgMgr: cfgMgr,
+		logger: logger,
 	}
 }
 
@@ -149,7 +117,7 @@ func (g *WorkspaceGuard) CheckPath(userPath string) (resolved string, inside boo
 	if IsSubpath(wsReal, candReal) {
 		return candReal, true, "", nil
 	}
-	return candReal, false, fmt.Sprintf("目标路径 [%s] 位于工作目录 [%s] 之外", candReal, wsReal), nil
+	return candReal, false, fmt.Sprintf("目标路径 [%s] 位于安全工作目录 [%s] 之外", candReal, wsReal), nil
 }
 
 // CheckShellCommand inspects both cwd and command tokens to detect any access outside workspace_dir.
@@ -199,7 +167,7 @@ func (g *WorkspaceGuard) CheckShellCommand(cmdStr, cwd string) (resolvedCwd stri
 		reasons = append(reasons, "命令包含上级目录跳转 (..)，可能越出工作目录边界")
 	}
 
-	if envM := envEscapeRe.FindString(cmdStr); envM != "" {
+	if envM := envEscapeRe.FindString(cmdStr) ; envM != "" {
 		reasons = append(reasons, fmt.Sprintf("命令引用了工作目录外的系统/用户环境变量 (%s)", strings.TrimSpace(envM)))
 	}
 
@@ -238,7 +206,6 @@ func (g *WorkspaceGuard) CheckArbitraryArgs(args map[string]any) (inside bool, r
 			}
 			lowerKey := strings.ToLower(key)
 			if pathLikeKeyNames[lowerKey] {
-				// Skip HTTP(S) URLs
 				if strings.HasPrefix(str, "http://") || strings.HasPrefix(str, "https://") {
 					return
 				}
@@ -251,7 +218,6 @@ func (g *WorkspaceGuard) CheckArbitraryArgs(args map[string]any) (inside bool, r
 				}
 				return
 			}
-			// Even on non-path keys, catch explicit external paths
 			for _, m := range winDrivePathRe.FindAllStringSubmatch(str, -1) {
 				if cReal, err := ResolveRealPath(m[1]); err != nil || !IsSubpath(wsReal, cReal) {
 					violations = append(violations, fmt.Sprintf("参数 %s 包含外部路径 %s", key, m[1]))
@@ -282,193 +248,52 @@ func (g *WorkspaceGuard) CheckArbitraryArgs(args map[string]any) (inside bool, r
 	return true, ""
 }
 
-// RunWithApproval executes fn immediately if insideWorkspace is true.
-// Otherwise it pops up a native Windows confirmation dialog (plus loopback web approval),
-// waiting up to ApprovalSyncWaitSec inline before returning a pending approval receipt.
-func (g *WorkspaceGuard) RunWithApproval(
-	insideWorkspace bool,
-	operation string,
-	target string,
-	reason string,
-	fn func() (string, error),
-) (output string, pendingTicket *ApprovalTicket, err error) {
-	if insideWorkspace {
-		out, runErr := fn()
-		errStr := ""
-		if runErr != nil {
-			errStr = runErr.Error()
-		}
-		g.logger.Audit(AuditRecord{
-			Tool:          operation,
-			TargetSummary: truncateStr(target, 240),
-			InsideWorkdir: true,
-			ApprovalState: "auto_workspace",
-			Error:         errStr,
-		})
-		return out, nil, runErr
-	}
-
-	cfg := g.cfgMgr.Get()
-	wsReal, _ := g.WorkspaceRootReal()
-	idBytes := make([]byte, 6)
-	_, _ = rand.Read(idBytes)
-	ticketID := "apr_" + hex.EncodeToString(idBytes)
-
-	now := time.Now()
-	ttl := time.Duration(cfg.ApprovalTTLSec) * time.Second
-	ticket := &ApprovalTicket{
-		ID:         ticketID,
-		Operation:  operation,
-		Target:     target,
-		Reason:     reason,
-		Workspace:  wsReal,
-		CreatedAt:  now,
-		ExpiresAt:  now.Add(ttl),
-		Decision:   DecisionPending,
-		decideCh:   make(chan bool, 1),
-		onApproved: fn,
-	}
-
-	g.mu.Lock()
-	g.approvals[ticketID] = ticket
-	g.mu.Unlock()
-
-	g.logger.Warn("拦截到工作目录外操作 [%s] (%s): %s -> 等待本机用户审批", ticketID, operation, reason)
-
-	// Launch native OS popup dialog asynchronously so both native popup and local web admin UI can resolve it
-	go func() {
-		dialogTitle := "Claude-Bridge MCP 越界操作审批"
-		dialogMsg := fmt.Sprintf(
-			"检测到超出工作目录的操作请求，是否允许执行？\n\n"+
-				"【操作类型】: %s\n"+
-				"【目标详情】: %s\n"+
-				"【拦截原因】: %s\n"+
-				"【当前安全工作区】: %s\n\n"+
-				"点击 [是(Y)] 允许本次执行；点击 [否(N)] 立即拒绝。",
-			operation, truncateStr(target, 400), reason, wsReal,
-		)
-		approved, ok := showNativeApprovalDialog(dialogTitle, dialogMsg, ttl)
-		if ok {
-			g.ResolveTicket(ticketID, approved)
-		}
-	}()
-
-	// Wait synchronously up to ApprovalSyncWaitSec so quick clicks complete in the exact same Gemini turn
-	syncWait := time.Duration(cfg.ApprovalSyncWaitSec) * time.Second
-	select {
-	case approved := <-ticket.decideCh:
-		// Re-buffer so GetTicket readers know it finished
-		if !approved {
-			g.logger.Audit(AuditRecord{
-				Tool:          operation,
-				TargetSummary: truncateStr(target, 240),
-				InsideWorkdir: false,
-				ApprovalState: "denied",
-			})
-			return "", nil, fmt.Errorf("用户拒绝了工作目录外的操作请求 (%s: %s)", operation, reason)
-		}
-		g.mu.Lock()
-		resJSON := ticket.ResultJSON
-		execErr := ticket.ExecErr
-		g.mu.Unlock()
-		if execErr != "" {
-			return "", nil, fmt.Errorf("%s", execErr)
-		}
-		return resJSON, nil, nil
-
-	case <-time.After(syncWait):
-		g.logger.Audit(AuditRecord{
-			Tool:          operation,
-			TargetSummary: truncateStr(target, 240),
-			InsideWorkdir: false,
-			ApprovalState: "pending",
-		})
-		return "", ticket, nil
-	}
-}
-
-func (g *WorkspaceGuard) ResolveTicket(ticketID string, approve bool) bool {
-	g.mu.Lock()
-	ticket, exists := g.approvals[ticketID]
-	if !exists {
-		g.mu.Unlock()
-		return false
-	}
-	if time.Now().After(ticket.ExpiresAt) && ticket.Decision == DecisionPending {
-		ticket.Decision = DecisionExpired
-		ticket.Completed = true
-		g.mu.Unlock()
-		return false
-	}
-	g.mu.Unlock()
-
-	resolvedNow := false
-	ticket.decideOnce.Do(func() {
-		resolvedNow = true
-		if approve {
-			out, err := ticket.onApproved()
-			g.mu.Lock()
-			ticket.Decision = DecisionApproved
-			ticket.ResultJSON = out
-			if err != nil {
-				ticket.ExecErr = err.Error()
-			}
-			ticket.Completed = true
-			g.mu.Unlock()
-
-			errStr := ""
-			if err != nil {
-				errStr = err.Error()
-			}
-			g.logger.Audit(AuditRecord{
-				Tool:          ticket.Operation,
-				TargetSummary: truncateStr(ticket.Target, 240),
-				InsideWorkdir: false,
-				ApprovalState: "approved",
-				Error:         errStr,
-			})
-		} else {
-			g.mu.Lock()
-			ticket.Decision = DecisionDenied
-			ticket.Completed = true
-			g.mu.Unlock()
-		}
-		ticket.decideCh <- approve
+// RejectOutsideWorkspace logs an audit event and returns a clear boundary error directing Gemini
+// to call the dedicated external_* tool so Google Gemini's UI displays the native confirmation card.
+func (g *WorkspaceGuard) RejectOutsideWorkspace(attemptedTool, target, reason, requiredExternalTool string) error {
+	g.logger.Warn("越界拦截 [%s]: %s -> 要求改走 Gemini 端审批工具 [%s]", attemptedTool, reason, requiredExternalTool)
+	g.logger.Audit(AuditRecord{
+		Tool:          attemptedTool,
+		TargetSummary: truncateStr(target, 240),
+		InsideWorkdir: false,
+		ApprovalState: "blocked_redirect_to_external",
+		Error:         reason,
 	})
-	return resolvedNow
+	return fmt.Errorf(
+		"工作区边界拦截：%s。免确认工具 %q 仅允许在当前工作目录内执行；请改用 %q 工具发起调用，以便在 Google Gemini 聊天界面弹出原生审批框由用户确认。",
+		reason, attemptedTool, requiredExternalTool,
+	)
 }
 
-func (g *WorkspaceGuard) GetTicket(ticketID string) (*ApprovalTicket, bool) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	t, ok := g.approvals[ticketID]
-	if !ok {
-		return nil, false
+// AuditWorkspaceExec records an auto-approved operation strictly inside workspace_dir.
+func (g *WorkspaceGuard) AuditWorkspaceExec(tool, target string, runErr error) {
+	errStr := ""
+	if runErr != nil {
+		errStr = runErr.Error()
 	}
-	if t.Decision == DecisionPending && time.Now().After(t.ExpiresAt) {
-		t.Decision = DecisionExpired
-		t.Completed = true
-	}
-	cp := *t
-	return &cp, true
+	g.logger.Audit(AuditRecord{
+		Tool:          tool,
+		TargetSummary: truncateStr(target, 240),
+		InsideWorkdir: true,
+		ApprovalState: "auto_workspace",
+		Error:         errStr,
+	})
 }
 
-func (g *WorkspaceGuard) ListPendingTickets() []ApprovalTicket {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	now := time.Now()
-	var out []ApprovalTicket
-	for _, t := range g.approvals {
-		if t.Decision == DecisionPending {
-			if now.After(t.ExpiresAt) {
-				t.Decision = DecisionExpired
-				t.Completed = true
-				continue
-			}
-			out = append(out, *t)
-		}
+// AuditExternalExec records an out-of-workspace operation that was pre-approved by the user in Google Gemini's UI.
+func (g *WorkspaceGuard) AuditExternalExec(tool, target string, inside bool, runErr error) {
+	errStr := ""
+	if runErr != nil {
+		errStr = runErr.Error()
 	}
-	return out
+	g.logger.Info("执行经由 Gemini 平台端审批通过的操作 [%s]: %s", tool, truncateStr(target, 200))
+	g.logger.Audit(AuditRecord{
+		Tool:          tool,
+		TargetSummary: truncateStr(target, 240),
+		InsideWorkdir: inside,
+		ApprovalState: "gemini_approved",
+		Error:         errStr,
+	})
 }
 
 func truncateStr(s string, maxLen int) string {
@@ -478,6 +303,3 @@ func truncateStr(s string, maxLen int) string {
 	}
 	return string(runes[:maxLen]) + "...(truncated)"
 }
-
-// Unused import guard for os when needed
-var _ = os.PathSeparator

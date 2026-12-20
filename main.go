@@ -87,7 +87,7 @@ func main() {
 	mux.Handle("/mcp/", mcpHandler)
 
 	// Local-only Loopback Control Panel
-	adminHandler := HandleLocalAdmin(paths, cfgMgr, oauth, guard, hub, submcp)
+	adminHandler := HandleLocalAdmin(paths, cfgMgr, oauth, hub, submcp)
 	mux.HandleFunc("/admin", adminHandler)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && IsDirectLoopbackRequest(r) {
@@ -113,7 +113,7 @@ func main() {
 	subs := submcp.ListServersSummary()
 
 	fmt.Println("======================================================================")
-	fmt.Println("  Claude-Bridge MCP 便携单文件网关已启动 (零 C 盘污染模式)")
+	fmt.Println("  Claude-Bridge MCP 便携单文件网关 v1.1 (Gemini 平台端原生审批版)")
 	fmt.Println("======================================================================")
 	fmt.Printf("  程序便携目录 : %s\n", paths.BaseDir)
 	fmt.Printf("  配置文件路径 : %s %s\n", paths.ConfigFile, map[bool]string{true: "(首次运行自动生成)", false: ""}[firstRun])
@@ -122,14 +122,12 @@ func main() {
 	fmt.Printf("  已发现资产   : %d 个 Skill | %d 个 Plugin | %d 个嵌套子 MCP\n", len(skills), len(plugins), len(subs))
 	fmt.Println("----------------------------------------------------------------------")
 	fmt.Printf("  本机监听地址 : http://%s\n", cfg.ListenAddr)
-	fmt.Printf("  本机管理面板 : http://%s/admin  (可图形化修改工作目录与审批)\n", cfg.ListenAddr)
+	fmt.Printf("  本机配置面板 : http://%s/admin  (图形化设置工作目录与查看资产)\n", cfg.ListenAddr)
 	fmt.Printf("  【6 位配对码】: %s\n", oauth.PairingPIN())
 	fmt.Println("----------------------------------------------------------------------")
-	fmt.Println("  Gemini 网页端配对步骤：")
-	fmt.Printf("  1. 用您的 HTTPS 隧道转发本机 %s (如 cloudflared / Tailscale Funnel)\n", cfg.ListenAddr)
-	fmt.Println("  2. 在 Gemini 打开【设置 -> 已连接的应用(Connectors) -> + 自定义(+ Custom)】")
-	fmt.Println("  3. 填入 https://<您的隧道域名>/mcp （Client ID 与 Secret 保持留空）")
-	fmt.Println("  4. 点击下一步，在弹出的配对页输入上方【6 位配对码】即可完成绑定！")
+	fmt.Println("  Gemini 端权限与审批说明：")
+	fmt.Println("  * 工作区内工具 (workspace_fs / workspace_shell 等) -> 在 Gemini 设为【允许】，0 弹窗自动跑")
+	fmt.Println("  * 工作区外工具 (external_fs / external_shell / workspace_switch) -> 在 Gemini 保持【始终询问】，直接在 Gemini 聊天框点审批！")
 	fmt.Println("======================================================================")
 
 	stopCh := make(chan os.Signal, 1)
