@@ -187,7 +187,7 @@ func (h *MCPHTTPHandler) processSingle(ctx context.Context, req JSONRPCRequest) 
 				},
 				"serverInfo": map[string]string{
 					"name":    "claude-bridge-mcp",
-					"version": "1.1.0",
+					"version": "1.2.0",
 				},
 				"instructions": gatewayInstructions,
 			},

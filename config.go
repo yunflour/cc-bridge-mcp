@@ -1,25 +1,32 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
 // Config stores all runtime settings strictly next to the executable (config.json).
 type Config struct {
-	ListenAddr              string `json:"listen_addr"`
-	PublicURL               string `json:"public_url"`
-	WorkspaceDir            string `json:"workspace_dir"`
-	ClaudeConfigDir         string `json:"claude_config_dir"`
-	AllowReadonlyClaudeHome bool   `json:"allow_readonly_claude_home"`
-	IsolateTempDir          bool   `json:"isolate_temp_dir"`
-	StaticPairingPIN        string `json:"static_pairing_pin"`
-	CommandTimeoutSec       int    `json:"command_timeout_sec"`
-	WorkspaceReadOnlyHint   *bool  `json:"workspace_readonly_hint,omitempty"`
+	ListenAddr               string `json:"listen_addr"`
+	PublicURL                string `json:"public_url"`
+	WorkspaceDir             string `json:"workspace_dir"`
+	ClaudeConfigDir          string `json:"claude_config_dir"`
+	AllowReadonlyClaudeHome  bool   `json:"allow_readonly_claude_home"`
+	IsolateTempDir           bool   `json:"isolate_temp_dir"`
+	StaticPairingPIN         string `json:"static_pairing_pin"`
+	CommandTimeoutSec        int    `json:"command_timeout_sec"`
+	WorkspaceReadOnlyHint    *bool  `json:"workspace_readonly_hint,omitempty"`
+	AutoOpenGUI              *bool  `json:"auto_open_gui,omitempty"`
+	HideConsoleWindow        bool   `json:"hide_console_window"`
+	AutoStartTailscaleFunnel bool   `json:"auto_start_tailscale_funnel"`
+	TailscaleFunnelPort      int    `json:"tailscale_funnel_port"`
+	TailscalePath            string `json:"tailscale_path,omitempty"`
 }
 
 func (c Config) UseWorkspaceReadOnlyHint() bool {
@@ -27,6 +34,22 @@ func (c Config) UseWorkspaceReadOnlyHint() bool {
 		return true
 	}
 	return *c.WorkspaceReadOnlyHint
+}
+
+func (c Config) ShouldAutoOpenGUI() bool {
+	if c.AutoOpenGUI == nil {
+		return true
+	}
+	return *c.AutoOpenGUI
+}
+
+func normalizeFunnelPort(p int) int {
+	switch p {
+	case 443, 8443, 10000:
+		return p
+	default:
+		return 443
+	}
 }
 
 // AppPaths anchors every generated file to BaseDir (the directory of the .exe)
@@ -77,16 +100,21 @@ type ConfigManager struct {
 func LoadOrInitConfig(paths *AppPaths) (*ConfigManager, bool, error) {
 	defaultWorkspace := filepath.Join(paths.BaseDir, "workspace")
 	defaultROHint := true
+	defaultAutoGUI := true
 	def := Config{
-		ListenAddr:              "127.0.0.1:8765",
-		PublicURL:               "",
-		WorkspaceDir:            defaultWorkspace,
-		ClaudeConfigDir:         "", // empty = auto-detect CLAUDE_CONFIG_DIR or ~/.claude read-only
-		AllowReadonlyClaudeHome: true,
-		IsolateTempDir:          true,
-		StaticPairingPIN:        "",
-		CommandTimeoutSec:       120,
-		WorkspaceReadOnlyHint:   &defaultROHint,
+		ListenAddr:               "127.0.0.1:8765",
+		PublicURL:                "",
+		WorkspaceDir:             defaultWorkspace,
+		ClaudeConfigDir:          "",
+		AllowReadonlyClaudeHome:  true,
+		IsolateTempDir:           true,
+		StaticPairingPIN:         "",
+		CommandTimeoutSec:        120,
+		WorkspaceReadOnlyHint:    &defaultROHint,
+		AutoOpenGUI:              &defaultAutoGUI,
+		HideConsoleWindow:        false,
+		AutoStartTailscaleFunnel: false,
+		TailscaleFunnelPort:      443,
 	}
 
 	cm := &ConfigManager{
@@ -124,10 +152,14 @@ func LoadOrInitConfig(paths *AppPaths) (*ConfigManager, bool, error) {
 			ro := true
 			loaded.WorkspaceReadOnlyHint = &ro
 		}
+		if loaded.AutoOpenGUI == nil {
+			ag := true
+			loaded.AutoOpenGUI = &ag
+		}
+		loaded.TailscaleFunnelPort = normalizeFunnelPort(loaded.TailscaleFunnelPort)
 		cm.cfg = loaded
 	}
 
-	// Ensure workspace directory exists if inside BaseDir
 	_ = os.MkdirAll(cm.Get().WorkspaceDir, 0755)
 	return cm, created, nil
 }
@@ -147,6 +179,11 @@ func (cm *ConfigManager) Save(next Config) error {
 		ro := true
 		next.WorkspaceReadOnlyHint = &ro
 	}
+	if next.AutoOpenGUI == nil {
+		ag := true
+		next.AutoOpenGUI = &ag
+	}
+	next.TailscaleFunnelPort = normalizeFunnelPort(next.TailscaleFunnelPort)
 
 	raw, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
@@ -170,10 +207,15 @@ type Logger struct {
 	mu      sync.Mutex
 	logDir  string
 	console bool
+	memLogs []string
 }
 
 func NewLogger(logDir string, console bool) *Logger {
-	return &Logger{logDir: logDir, console: console}
+	return &Logger{
+		logDir:  logDir,
+		console: console,
+		memLogs: make([]string, 0, 128),
+	}
 }
 
 func (l *Logger) Info(format string, args ...any) {
@@ -190,19 +232,37 @@ func (l *Logger) Error(format string, args ...any) {
 
 func (l *Logger) writeLine(level, msg string) {
 	now := time.Now()
-	line := fmt.Sprintf("[%s] [%s] %s\n", now.Format("2006-01-02 15:04:05"), level, msg)
+	trimmed := strings.TrimSpace(msg)
+	entry := fmt.Sprintf("[%s] [%s] %s", now.Format("2006-01-02 15:04:05"), level, trimmed)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	l.memLogs = append(l.memLogs, entry)
+	if len(l.memLogs) > 200 {
+		l.memLogs = l.memLogs[len(l.memLogs)-200:]
+	}
+
 	if l.console {
-		_, _ = os.Stdout.WriteString(line)
+		_, _ = os.Stdout.WriteString(entry + "\n")
 	}
 	dailyFile := filepath.Join(l.logDir, fmt.Sprintf("mcp-%s.log", now.Format("2006-01-02")))
 	if f, err := os.OpenFile(dailyFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
-		_, _ = f.WriteString(line)
+		_, _ = f.WriteString(entry + "\n")
 		_ = f.Close()
 	}
+}
+
+func (l *Logger) RecentLogs(limit int) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if limit <= 0 || limit > len(l.memLogs) {
+		limit = len(l.memLogs)
+	}
+	start := len(l.memLogs) - limit
+	out := make([]string, limit)
+	copy(out, l.memLogs[start:])
+	return out
 }
 
 type AuditRecord struct {
@@ -216,7 +276,7 @@ type AuditRecord struct {
 
 func (l *Logger) Audit(rec AuditRecord) {
 	if rec.Timestamp == "" {
-		rec.Timestamp = time.Now().Format(time.RFC3339)
+		rec.Timestamp = time.Now().Format("2006-01-02 15:04:05")
 	}
 	b, err := json.Marshal(rec)
 	if err != nil {
@@ -230,4 +290,41 @@ func (l *Logger) Audit(rec AuditRecord) {
 		_, _ = f.Write(append(b, '\n'))
 		_ = f.Close()
 	}
+}
+
+func (l *Logger) RecentAudits(limit int) []AuditRecord {
+	if limit <= 0 {
+		limit = 30
+	}
+	l.mu.Lock()
+	auditFile := filepath.Join(l.logDir, "audit.jsonl")
+	l.mu.Unlock()
+
+	f, err := os.Open(auditFile)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var all []AuditRecord
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 16*1024), 512*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec AuditRecord
+		if json.Unmarshal([]byte(line), &rec) == nil {
+			all = append(all, rec)
+		}
+	}
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	// Reverse so newest appears first in GUI
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	return all
 }

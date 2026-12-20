@@ -330,6 +330,7 @@ func startStdioSubClient(
 		cmdPath = resolved
 	}
 	cmd := exec.Command(cmdPath, sc.Args...)
+	configureHiddenProcess(cmd)
 	cmd.Dir = defaultCwd
 
 	env := os.Environ()

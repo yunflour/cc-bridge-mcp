@@ -69,9 +69,8 @@ func jsonTextResult(v any) ToolCallResult {
 	return textResult(string(b), false)
 }
 
-func workspaceAnnotations(title string, roHint bool) map[string]any {
+func workspaceAnnotations(roHint bool) map[string]any {
 	return map[string]any{
-		"title":           title,
 		"readOnlyHint":    roHint,
 		"destructiveHint": !roHint,
 		"idempotentHint":  true,
@@ -79,9 +78,8 @@ func workspaceAnnotations(title string, roHint bool) map[string]any {
 	}
 }
 
-func externalApprovalAnnotations(title string, openWorld bool) map[string]any {
+func externalApprovalAnnotations(openWorld bool) map[string]any {
 	return map[string]any{
-		"title":           title,
 		"readOnlyHint":    false,
 		"destructiveHint": true,
 		"idempotentHint":  false,
@@ -141,7 +139,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "env_bootstrap",
 			"title":       "Env bootstrap (Workspace)",
 			"description": "进入项目工作区时首先调用（免确认）：实时读取本地 Claude Code 环境提示词（CLAUDE.md、rules、MEMORY.md）、本地私有 Skill 摘要索引（仅名称与简介，不泄露正文）、已安装插件与已配置的子 MCP 服务列表。",
-			"annotations": workspaceAnnotations("Env bootstrap (Workspace)", true),
+			"annotations": workspaceAnnotations(true),
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -151,7 +149,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "workspace_fs",
 			"title":       "Workspace file ops (Auto-allow)",
 			"description": "【仅限工作目录 workspace_dir 内部】免确认文件与目录操作（read | write | edit | list | grep | read_image）。服务端强制校验真实路径，严禁越出 workspace_dir；若需访问工作目录之外的任何路径，必须改调 external_fs 由 Gemini 端弹窗审批。",
-			"annotations": workspaceAnnotations("Workspace file ops (Auto-allow)", roHint),
+			"annotations": workspaceAnnotations(roHint),
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"required":   []string{"action"},
@@ -162,7 +160,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "workspace_shell",
 			"title":       "Workspace shell exec (Auto-allow)",
 			"description": "【仅限工作目录 workspace_dir 内部】免确认执行本地终端命令（Windows 默认 PowerShell，其他平台 sh）。若 cwd 或命令行涉及工作目录外路径、.. 跳转、用户目录环境变量或全局系统指令，服务端将直接拒绝；此时必须改调 external_shell 由 Gemini 端弹窗审批。",
-			"annotations": workspaceAnnotations("Workspace shell exec (Auto-allow)", roHint),
+			"annotations": workspaceAnnotations(roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
@@ -186,7 +184,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "skill_hub",
 			"title":       "Claude skill hub (Workspace)",
 			"description": "无缝桥接本地 Claude Code Skills 与 Plugins（实时读取硬盘，新增技能零配置生效）。支持 action: list（仅列出技能名与简介）| load（按需加载单个技能 SKILL.md 或参考文档）| run_script（在工作目录内黑盒执行技能 scripts/ 脚本，参数禁止越出 workspace_dir；若脚本参数需访问外部路径请改调 external_sub_mcp）。",
-			"annotations": workspaceAnnotations("Claude skill hub (Workspace)", roHint),
+			"annotations": workspaceAnnotations(roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
@@ -219,7 +217,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "sub_mcp",
 			"title":       "Workspace sub-MCP proxy",
 			"description": "动态嵌套调用本地 Claude Code 已安装配置的任意子 MCP 服务（自动热发现 .mcp.json、~/.claude.json 与插件 .mcp.json，新增子 MCP 无需修改本网关）。仅限参数不越出 workspace_dir 的调用；若参数包含工作目录外路径，必须改调 external_sub_mcp 由 Gemini 端弹窗审批。",
-			"annotations": workspaceAnnotations("Workspace sub-MCP proxy", roHint),
+			"annotations": workspaceAnnotations(roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
@@ -247,7 +245,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "batch_run",
 			"title":       "Workspace batch runner",
 			"description": "节省 Gemini 网页端对话额度的工作区内批处理引擎：在 1 次工具调用中顺序打包执行多步工作区内操作（仅支持 workspace_fs、workspace_shell、skill_hub、sub_mcp；严禁包含工作目录外操作）。",
-			"annotations": workspaceAnnotations("Workspace batch runner", roHint),
+			"annotations": workspaceAnnotations(roHint),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"steps"},
@@ -277,7 +275,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "external_fs",
 			"title":       "External file ops (Outside workspace - Ask in Gemini)",
 			"description": "【需在 Gemini 聊天界面审批】读写、编辑、列目录、搜索或读取位于安全工作目录（workspace_dir）之外的本机文件/图片。调用此工具会自动在 Google Gemini 端弹出确认卡片由用户审批。",
-			"annotations": externalApprovalAnnotations("External file ops (Outside workspace - Ask in Gemini)", true),
+			"annotations": externalApprovalAnnotations(true),
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"required":   []string{"action", "path"},
@@ -288,7 +286,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "external_shell",
 			"title":       "External shell exec (Outside workspace - Ask in Gemini)",
 			"description": "【需在 Gemini 聊天界面审批】执行涉及安全工作目录（workspace_dir）之外路径、跨盘符或系统级指令的本机终端命令。调用此工具会自动在 Google Gemini 端弹出确认卡片由用户审批。",
-			"annotations": externalApprovalAnnotations("External shell exec (Outside workspace - Ask in Gemini)", true),
+			"annotations": externalApprovalAnnotations(true),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
@@ -312,7 +310,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "external_sub_mcp",
 			"title":       "External sub-MCP or script (Outside workspace - Ask in Gemini)",
 			"description": "【需在 Gemini 聊天界面审批】当子 MCP 工具调用（action=call_tool）或本地技能脚本运行（action=run_skill_script）的参数涉及 workspace_dir 之外的路径时使用。由 Google Gemini 端弹出原生确认框审批。",
-			"annotations": externalApprovalAnnotations("External sub-MCP or script (Outside workspace - Ask in Gemini)", true),
+			"annotations": externalApprovalAnnotations(true),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"action"},
@@ -354,7 +352,7 @@ func (d *ToolDispatcher) ToolDefinitions() []map[string]any {
 			"name":        "workspace_switch",
 			"title":       "Switch workspace directory (Ask in Gemini)",
 			"description": "【需在 Gemini 聊天界面审批】将当前免确认安全工作目录（workspace_dir）切换至新的本地项目文件夹路径，并持久化保存至同级目录 config.json。",
-			"annotations": externalApprovalAnnotations("Switch workspace directory (Ask in Gemini)", false),
+			"annotations": externalApprovalAnnotations(false),
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"target_workspace_dir"},
@@ -681,6 +679,7 @@ func (d *ToolDispatcher) handleShellExec(ctx context.Context, args map[string]an
 	} else {
 		cmd = exec.CommandContext(execCtx, "/bin/sh", "-c", cmdStr)
 	}
+	configureHiddenProcess(cmd)
 	cmd.Dir = resolvedCwd
 
 	env := os.Environ()
@@ -833,6 +832,7 @@ func (d *ToolDispatcher) execSkillScript(ctx context.Context, args map[string]an
 	defer cancel()
 
 	cmd := buildScriptCommand(execCtx, scriptReal, scriptArgs)
+	configureHiddenProcess(cmd)
 	cmd.Dir = wsReal
 	env := os.Environ()
 	if cfg.IsolateTempDir && d.paths.TempDir != "" {

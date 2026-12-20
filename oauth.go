@@ -59,6 +59,7 @@ type OAuthServer struct {
 	mu         sync.Mutex
 	paths      *AppPaths
 	cfgMgr     *ConfigManager
+	tsMgr      *TailscaleManager
 	logger     *Logger
 	state      PersistedAuthState
 	authCodes  map[string]PendingAuthCode
@@ -68,10 +69,11 @@ type OAuthServer struct {
 	failResetAt time.Time
 }
 
-func NewOAuthServer(paths *AppPaths, cfgMgr *ConfigManager, logger *Logger) (*OAuthServer, error) {
+func NewOAuthServer(paths *AppPaths, cfgMgr *ConfigManager, tsMgr *TailscaleManager, logger *Logger) (*OAuthServer, error) {
 	s := &OAuthServer{
 		paths:     paths,
 		cfgMgr:    cfgMgr,
+		tsMgr:     tsMgr,
 		logger:    logger,
 		authCodes: make(map[string]PendingAuthCode),
 		state: PersistedAuthState{
@@ -176,39 +178,54 @@ func (s *OAuthServer) PublicBaseURL(r *http.Request) string {
 	if configured := strings.TrimRight(strings.TrimSpace(s.cfgMgr.Get().PublicURL), "/"); configured != "" {
 		return configured
 	}
-	proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
-	if proto == "" {
-		if r.TLS != nil {
-			proto = "https"
-		} else {
-			proto = "http"
-		}
-	}
 	host := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
 	if host == "" {
 		host = r.Host
 	}
-	if proto == "http" && !isLoopbackHost(host) {
+	if !isLoopbackHost(host) {
+		proto := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])
+		if proto == "" || proto == "http" {
+			proto = "https"
+		}
+		return fmt.Sprintf("%s://%s", proto, host)
+	}
+	if s.tsMgr != nil {
+		if tsBase := s.tsMgr.CachedPublicBaseURL(); tsBase != "" {
+			return tsBase
+		}
+	}
+	proto := "http"
+	if r.TLS != nil {
 		proto = "https"
 	}
 	return fmt.Sprintf("%s://%s", proto, host)
 }
 
 func isLoopbackHost(hostport string) bool {
-	h := hostport
-	if parsedHost, _, err := net.SplitHostPort(hostport); err == nil {
+	h := strings.TrimSpace(hostport)
+	if h == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(h); err == nil {
 		h = parsedHost
 	}
 	h = strings.ToLower(strings.Trim(h, "[]"))
 	return h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
-// IsDirectLoopbackRequest rejects any request forwarded through a public tunnel so /admin stays strictly local.
+// IsDirectLoopbackRequest rejects any request forwarded through Tailscale Funnel, Tailscale Serve,
+// Cloudflare Tunnel, ngrok, or DNS rebinding so /admin and /admin/api/* stay strictly local.
 func IsDirectLoopbackRequest(r *http.Request) bool {
-	if r.Header.Get("X-Forwarded-For") != "" ||
+	if r.Header.Get("Tailscale-Funnel-Request") != "" ||
+		r.Header.Get("Tailscale-User-Login") != "" ||
+		r.Header.Get("X-Forwarded-For") != "" ||
 		r.Header.Get("X-Forwarded-Host") != "" ||
-		r.Header.Get("Cf-Connecting-Ip") != "" ||
-		r.Header.Get("Tailscale-User-Login") != "" {
+		r.Header.Get("X-Forwarded-Proto") != "" ||
+		r.Header.Get("Forwarded") != "" ||
+		r.Header.Get("Cf-Connecting-Ip") != "" {
+		return false
+	}
+	if !isLoopbackHost(r.Host) {
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -254,7 +271,6 @@ func (s *OAuthServer) WriteUnauthorized(w http.ResponseWriter, r *http.Request) 
 	_, _ = w.Write([]byte(`{"error":"unauthorized","error_description":"OAuth 2.1 Bearer token required"}`))
 }
 
-// HandleProtectedResourceMetadata serves RFC 9728 metadata for Gemini Custom Connectors.
 func (s *OAuthServer) HandleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	base := s.PublicBaseURL(r)
 	resp := map[string]any{
@@ -266,7 +282,6 @@ func (s *OAuthServer) HandleProtectedResourceMetadata(w http.ResponseWriter, r *
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// HandleAuthServerMetadata serves RFC 8414 & OIDC discovery metadata.
 func (s *OAuthServer) HandleAuthServerMetadata(w http.ResponseWriter, r *http.Request) {
 	base := s.PublicBaseURL(r)
 	resp := map[string]any{
@@ -284,7 +299,6 @@ func (s *OAuthServer) HandleAuthServerMetadata(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// HandleRegister implements RFC 7591 Dynamic Client Registration so Gemini needs zero manual Client ID/Secret.
 func (s *OAuthServer) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"})
@@ -392,7 +406,7 @@ var pairingPageTmpl = template.Must(template.New("pair").Parse(`<!DOCTYPE html>
 <body>
   <div class="card">
     <h1>Claude-Bridge MCP 安全配对</h1>
-    <p class="sub">Gemini 正在请求连接您的本机开发环境。请查看电脑上运行的 <b>claude-bridge-mcp.exe</b> 控制台窗口，输入显示的 6 位配对码完成绑定。</p>
+    <p class="sub">Gemini 正在请求连接您的本机开发环境。请查看本机图形控制台显示的 6 位配对码完成绑定。</p>
     <div class="ws-box"><b>当前免确认工作区：</b><br>{{.Workspace}}<br><span style="color:#64748b">（工作区内自动放行；工作区外操作由 Google Gemini 聊天界面原生弹窗审批）</span></div>
     {{if .Error}}<div class="err">{{.Error}}</div>{{end}}
     <form method="POST" action="/authorize">
@@ -410,7 +424,6 @@ var pairingPageTmpl = template.Must(template.New("pair").Parse(`<!DOCTYPE html>
 </body>
 </html>`))
 
-// HandleAuthorize renders the PIN pairing form (GET) and validates PIN to issue an auth code (POST).
 func (s *OAuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if r.Method == http.MethodPost {
@@ -502,7 +515,7 @@ func (s *OAuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.failCount++
 		s.mu.Unlock()
 		s.logger.Warn("配对失败：输入的配对码错误 (remote=%s)", r.RemoteAddr)
-		renderForm(http.StatusForbidden, "配对码不正确，请核对本机控制台窗口显示的 6 位数字。")
+		renderForm(http.StatusForbidden, "配对码不正确，请核对本机图形控制台显示的 6 位数字。")
 		return
 	}
 	s.failCount = 0
@@ -535,8 +548,6 @@ func (s *OAuthServer) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, dest.String(), http.StatusFound)
 }
 
-// HandleToken exchanges authorization_code (with PKCE S256) or refresh_token for Bearer tokens.
-// IMPORTANT: Returns the SAME refresh_token on refresh so Gemini Web/Mobile never drops the connection.
 func (s *OAuthServer) HandleToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "invalid_request"})
