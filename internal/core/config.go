@@ -20,8 +20,8 @@ import (
 	"github.com/x500x/local-mcp-go/internal/i18n"
 )
 
-// Version is the Go LocalMCP version (synced with upstream local-mcp 0.3.1-beta.7 @ 5ce805a).
-const Version = "0.2.45-go"
+// Version is the cc-bridge-mcp release version.
+const Version = "0.3.4"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
@@ -53,6 +53,7 @@ type Capabilities struct {
 	PinFallbackForControl bool `json:"pinFallbackForControl"`
 	GeminiNativeApproval  bool `json:"geminiNativeApproval"`
 	AutoSyncClaudeMCP     bool `json:"autoSyncClaudeMcp"`
+	ClaudeHooks           bool `json:"claudeHooks"`
 }
 
 // ConfigState holds the live runtime configuration.
@@ -123,6 +124,7 @@ type ConfigState struct {
 	GeminiNativeApproval    bool
 	AutoSyncClaudeMCP       bool
 	AutoEnableSkills        bool
+	EnableClaudeHooks       bool
 	ControlPin              string
 	RequireOAuthApprovalPin bool
 	OAuthTokenTTLSeconds    int
@@ -731,9 +733,9 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 	if strings.TrimSpace(merged["LOCALMCP_NO_OPEN"]) == "1" {
 		autoOpenBrowser = false
 	}
-	hideWindow := false
+	hideWindow := runtime.GOOS == "windows"
 	if v, ok := merged["HIDE_WINDOW"]; ok && strings.TrimSpace(v) != "" {
-		hideWindow = strings.TrimSpace(v) == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
+		hideWindow = strings.TrimSpace(v) != "0" && !strings.EqualFold(strings.TrimSpace(v), "false")
 	}
 	hideTaskWindows := true
 	if v, ok := merged["HIDE_TASK_WINDOWS"]; ok && strings.TrimSpace(v) != "" {
@@ -817,6 +819,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			GeminiNativeApproval:    merged["GEMINI_NATIVE_APPROVAL"] == "1" || strings.EqualFold(strings.TrimSpace(merged["GEMINI_NATIVE_APPROVAL"]), "true"),
 			AutoSyncClaudeMCP:       merged["AUTO_SYNC_CLAUDE_MCP"] == "1" || strings.EqualFold(strings.TrimSpace(merged["AUTO_SYNC_CLAUDE_MCP"]), "true"),
 			AutoEnableSkills:        merged["AUTO_ENABLE_SKILLS"] == "1" || strings.EqualFold(strings.TrimSpace(merged["AUTO_ENABLE_SKILLS"]), "true"),
+			EnableClaudeHooks:       strings.TrimSpace(merged["ENABLE_CLAUDE_HOOKS"]) != "0" && !strings.EqualFold(strings.TrimSpace(merged["ENABLE_CLAUDE_HOOKS"]), "false"),
 			ControlPin:              merged["LOCAL_CONTROL_PIN"],
 			RequireOAuthApprovalPin: merged["OAUTH_REQUIRE_APPROVAL_PIN"] == "1",
 			OAuthTokenTTLSeconds:    parseIntEnv(merged["OAUTH_TOKEN_TTL_SECONDS"], 2592000),
@@ -970,6 +973,11 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	if v, ok := pick("AUTO_ENABLE_SKILLS"); ok {
 		rc.state.AutoEnableSkills = strings.TrimSpace(v) == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
 	}
+	if v, ok := pick("ENABLE_CLAUDE_HOOKS"); ok && strings.TrimSpace(v) != "" {
+		rc.state.EnableClaudeHooks = strings.TrimSpace(v) != "0" && !strings.EqualFold(strings.TrimSpace(v), "false")
+	} else {
+		rc.state.EnableClaudeHooks = true
+	}
 	rc.state.ControlPin = pickVal("LOCAL_CONTROL_PIN")
 	rc.state.RequireOAuthApprovalPin = pickVal("OAUTH_REQUIRE_APPROVAL_PIN") == "1"
 	rc.state.PublicMcpURL = strings.TrimSpace(pickVal("PUBLIC_MCP_URL"))
@@ -1116,6 +1124,7 @@ func (rc *RuntimeConfig) Capabilities() Capabilities {
 		PinFallbackForControl: rc.HasConfiguredControlPin(),
 		GeminiNativeApproval:  s.GeminiNativeApproval,
 		AutoSyncClaudeMCP:     s.AutoSyncClaudeMCP,
+		ClaudeHooks:           s.EnableClaudeHooks,
 	}
 }
 

@@ -27,6 +27,7 @@ func buildClaudeBridgeTools(
 	cfg *core.RuntimeConfig,
 	auth *core.AuthService,
 	upstreams *mcpclient.Manager,
+	shellSessions *ShellSessionManager,
 	getRegistry func() *Registry,
 	onToolsChanged func(),
 ) []ToolDef {
@@ -34,7 +35,7 @@ func buildClaudeBridgeTools(
 		// ==================== Workspace Auto-Allowed Claude Code Tools ====================
 		{
 			Name:        "claude_env",
-			Description: "Bootstrap local Claude Code workspace context (auto-allowed): returns active Workspace Roots, merged CLAUDE.md / .claude/rules / MEMORY.md instructions, private Skills index (name & description only), installed Claude Plugins, and live upstream Sub-MCP servers.",
+			Description: "Bootstrap local Claude Code context with 1:1 native parity (auto-allowed): returns full user & project CLAUDE.md / rules / MEMORY.md (priority-protected), full Skills & Commands name + description catalog, Subagents (name + description + tools allowlist), Deferred Sub-MCP tool names + server instructions, and active PreToolUse/PostToolUse hooks + stateful shell capabilities.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -43,35 +44,127 @@ func buildClaudeBridgeTools(
 						"type":        "boolean",
 						"description": "Trigger live re-scan of ~/.claude.json, .mcp.json, and Claude plugin MCP servers (default true).",
 					},
+					"includePrompts": map[string]any{
+						"type":        "boolean",
+						"description": "Include merged user & project CLAUDE.md / rules / MEMORY.md in output (default true).",
+					},
+					"mcpMode": map[string]any{
+						"type":        "string",
+						"enum":        []string{"deferred", "summary"},
+						"description": "Sub-MCP listing mode: 'deferred' (default, Claude Code parity: bare tool names + server instructions) or 'summary' (adds 1-line tool summary).",
+					},
+					"describeTool": map[string]any{
+						"type":        "string",
+						"description": "ToolSearch equivalent: pass an upstream Sub-MCP tool name (e.g. 'seep__seep_pe_triage') or keyword to fetch its full description and inputSchema on demand.",
+					},
 				},
 			},
 			Handler: func(args map[string]any, _ core.AuthContext) core.ToolResult {
 				if boolArg(args, "syncMcp", true) && upstreams != nil {
 					upstreams.SyncClaudeCodeServers()
 				}
+				if descTarget := strings.TrimSpace(strArg(args, "describeTool")); descTarget != "" && upstreams != nil {
+					desc, ok := upstreams.DescribeTool(descTarget)
+					if !ok {
+						return core.ErrorResult(fmt.Errorf("upstream Sub-MCP tool not found or offline: %s", descTarget))
+					}
+					return core.JSONResult(map[string]any{
+						"ok":   true,
+						"tool": desc,
+					})
+				}
 				s := cfg.State()
 				snap := core.DiscoverClaudeEnvironment(s)
-				var mcpSnaps any
-				if upstreams != nil {
-					mcpSnaps = upstreams.Snapshots()
+				mcpMode := strArg(args, "mcpMode")
+				if mcpMode == "" {
+					mcpMode = "deferred"
 				}
-				return core.JSONResult(map[string]any{
+				var mcpCatalog []mcpclient.ServerCatalogEntry
+				if upstreams != nil {
+					mcpCatalog = upstreams.CatalogMode(mcpMode)
+				}
+
+				skillsOut := append([]core.ClaudeSkillEntry(nil), snap.Skills...)
+				hooksSummary := core.SummarizeClaudeToolHooks(s)
+				out := map[string]any{
 					"ok":                   true,
 					"workspaceRoots":       snap.WorkspaceRoots,
 					"geminiNativeApproval": s.GeminiNativeApproval,
-					"promptDocuments":      snap.PromptDocuments,
-					"skillsCount":          len(snap.Skills),
-					"skills":               snap.Skills,
-					"pluginsCount":         len(snap.Plugins),
-					"plugins":              snap.Plugins,
-					"upstreamMcpServers":   mcpSnaps,
-					"permissionPolicy":     "Operations strictly inside workspaceRoots execute automatically without confirmation. Any path, command, or sub-MCP argument outside workspaceRoots MUST use external_fs, external_shell, external_sub_mcp, or workspace_switch so Google Gemini's chat UI natively prompts the user for approval.",
-				})
+					"runtimeCapabilities": map[string]any{
+						"toolHooks": hooksSummary,
+						"persistentShell": "run_shell & external_shell support stateful interactive sessions (pass session_id='main' to keep cwd/env/conda across calls) and non-blocking background tasks (pass background=true, then manage with action='poll'|'send_input'|'kill'|'list_sessions' + session_id; pass command=':' when outer connector schema requires command).",
+					},
+					"pluginsCount":       len(snap.Plugins),
+					"plugins":            snap.Plugins,
+					"skillsCount":        len(skillsOut),
+					"skills":             skillsOut,
+					"agentsCount":        len(snap.Agents),
+					"agents":             snap.Agents,
+					"upstreamMcpServers": mcpCatalog,
+					"dynamicRoutingRule": "Claude Code native parity: (1) Skills & Commands carry full trigger descriptions—call skill_hub(action='load', skill_name=...) to read SKILL.md or command/agent body on demand. (2) Sub-MCP tools use Deferred Tools mode (bare tool names + server instructions)—inspect schema via connector describe or claude_env(describeTool=...), then call directly. (3) PreToolUse/PostToolUse hooks execute automatically; use session_id or background=true on run_shell/external_shell for stateful shells & long jobs.",
+					"permissionPolicy":   "Operations strictly inside workspaceRoots execute automatically without confirmation. Any path, command, or sub-MCP argument outside workspaceRoots MUST use external_fs, external_shell, external_sub_mcp, or workspace_switch so Google Gemini's chat UI natively prompts the user for approval.",
+				}
+				if boolArg(args, "includePrompts", true) {
+					out["promptDocuments"] = snap.PromptDocuments
+				}
+
+				// Priority Budget Guard (~56 KB target ceiling so outer transport never auto-truncates CLAUDE.md):
+				// Tier 1 (NEVER trimmed): promptDocuments (CLAUDE.md / rules / MEMORY.md)
+				// Tier 2 (Protected): user/workspace custom skills, plugin commands (e.g. omp:*), and subagents
+				// Tier 3 (Elastic): server-level MCP instructions -> third-party plugin skill descriptions -> bare-name deferredPluginSkills
+				const targetMaxBytes = 56000
+				payloadLen := func() int {
+					res := core.JSONResult(out)
+					if len(res.Content) == 0 {
+						return 0
+					}
+					return len(res.Content[0].Text)
+				}
+				if payloadLen() > targetMaxBytes {
+					for i := range mcpCatalog {
+						if len(mcpCatalog[i].Instructions) > 400 {
+							cut, _ := core.TruncateUTF8Bytes(mcpCatalog[i].Instructions, 400)
+							mcpCatalog[i].Instructions = cut + "..."
+						}
+					}
+					out["upstreamMcpServers"] = mcpCatalog
+				}
+				for _, capBytes := range []int{180, 80} {
+					if payloadLen() <= targetMaxBytes {
+						break
+					}
+					for i := range skillsOut {
+						isProtected := skillsOut[i].Scope == "global" || skillsOut[i].Scope == "workspace" || skillsOut[i].Kind == "command"
+						if !isProtected && len(skillsOut[i].Description) > capBytes {
+							cut, _ := core.TruncateUTF8Bytes(skillsOut[i].Description, capBytes)
+							skillsOut[i].Description = cut + "..."
+						}
+					}
+					out["skills"] = skillsOut
+				}
+				if payloadLen() > targetMaxBytes {
+					var kept []core.ClaudeSkillEntry
+					var deferredNames []string
+					for _, sk := range skillsOut {
+						isProtected := sk.Scope == "global" || sk.Scope == "workspace" || sk.Kind == "command"
+						if isProtected {
+							kept = append(kept, sk)
+						} else {
+							deferredNames = append(deferredNames, sk.Name)
+						}
+					}
+					skillsOut = kept
+					out["skills"] = skillsOut
+					if len(deferredNames) > 0 {
+						out["deferredPluginSkills"] = deferredNames
+					}
+				}
+				return core.JSONResult(out)
 			},
 		},
 		{
 			Name:        "skill_hub",
-			Description: "Zero-maintenance local Claude Code Skills & Plugins hub (auto-allowed inside workspace). Actions: 'list' (index only), 'load' (read SKILL.md or relative sub_file such as references/api.md), 'run_script' (execute skill scripts/ inside workspace; if args reference paths outside workspace, call external_sub_mcp instead).",
+			Description: "Zero-maintenance local Claude Code Skills, Commands & Subagents hub (auto-allowed inside workspace). Actions: 'list' (skills/commands & agents index), 'load' (read SKILL.md, command .md, agent .md, or relative sub_file), 'load_agent' (read subagent .md prompt body), 'run_script' (execute skill scripts/ inside workspace).",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type":     "object",
@@ -79,11 +172,11 @@ func buildClaudeBridgeTools(
 				"properties": map[string]any{
 					"action": map[string]any{
 						"type": "string",
-						"enum": []string{"list", "load", "run_script"},
+						"enum": []string{"list", "load", "load_agent", "run_script"},
 					},
 					"skill_name": map[string]any{
 						"type":        "string",
-						"description": "Target skill name for action='load' or 'run_script'.",
+						"description": "Target skill, command (e.g. 'omp:plan'), or agent name (e.g. 'omp:conductor') for 'load', 'load_agent', or 'run_script'.",
 					},
 					"sub_file": map[string]any{
 						"type":        "string",
@@ -106,15 +199,57 @@ func buildClaudeBridgeTools(
 				switch action {
 				case "list", "":
 					skills := core.ScanClaudeSkills(s)
+					agents := core.ScanClaudeAgents(s)
 					return core.JSONResult(map[string]any{
-						"ok":     true,
-						"count":  len(skills),
-						"skills": skills,
+						"ok":          true,
+						"count":       len(skills),
+						"skills":      skills,
+						"agentsCount": len(agents),
+						"agents":      agents,
+					})
+				case "load_agent":
+					ag, ok := core.FindClaudeAgent(s, strArg(args, "skill_name"))
+					if !ok {
+						return core.ErrorResult(fmt.Errorf("agent not found: %s", strArg(args, "skill_name")))
+					}
+					raw, err := os.ReadFile(ag.AgentFile)
+					if err != nil {
+						return core.ErrorResult(err)
+					}
+					content, truncated := core.TruncateUTF8Bytes(string(raw), 131072)
+					return core.JSONResult(map[string]any{
+						"ok":        true,
+						"agent":     ag.Name,
+						"tools":     ag.Tools,
+						"model":     ag.Model,
+						"scope":     ag.Scope,
+						"source":    ag.Source,
+						"content":   content,
+						"truncated": truncated,
 					})
 				case "load":
 					sk, ok := core.FindClaudeSkill(s, strArg(args, "skill_name"))
 					if !ok {
-						return core.ErrorResult(fmt.Errorf("skill not found: %s", strArg(args, "skill_name")))
+						// Seamlessly fall back to subagent lookup if skill_name names an agent (e.g. "omp:conductor")
+						if ag, aok := core.FindClaudeAgent(s, strArg(args, "skill_name")); aok {
+							raw, err := os.ReadFile(ag.AgentFile)
+							if err != nil {
+								return core.ErrorResult(err)
+							}
+							content, truncated := core.TruncateUTF8Bytes(string(raw), 131072)
+							return core.JSONResult(map[string]any{
+								"ok":        true,
+								"kind":      "agent",
+								"agent":     ag.Name,
+								"tools":     ag.Tools,
+								"model":     ag.Model,
+								"scope":     ag.Scope,
+								"source":    ag.Source,
+								"content":   content,
+								"truncated": truncated,
+							})
+						}
+						return core.ErrorResult(fmt.Errorf("skill or agent not found: %s", strArg(args, "skill_name")))
 					}
 					targetFile := sk.SkillFile
 					if sub := strings.TrimSpace(strArg(args, "sub_file")); sub != "" {
@@ -134,6 +269,7 @@ func buildClaudeBridgeTools(
 					return core.JSONResult(map[string]any{
 						"ok":        true,
 						"skill":     sk.Name,
+						"kind":      sk.Kind,
 						"scope":     sk.Scope,
 						"source":    sk.Source,
 						"scripts":   sk.Scripts,
@@ -260,14 +396,20 @@ func buildClaudeBridgeTools(
 		},
 		{
 			Name:        "external_shell",
-			Description: "[Requires User Approval in Google Gemini UI] Execute a terminal/shell command whose cwd, target paths, or scope extends OUTSIDE the configured Workspace Roots. Calling this tool triggers Google Gemini's native confirmation card.",
+			Description: "[Requires User Approval in Google Gemini UI] Execute a terminal/shell command whose cwd, target paths, or scope extends OUTSIDE Workspace Roots (supports persistent session_id and background=true + action='poll'|'send_input'|'kill'|'list_sessions').",
 			Destructive: true,
 			OpenWorld:   true,
 			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"command"},
+				"type": "object",
 				"properties": map[string]any{
-					"command":     map[string]any{"type": "string", "minLength": 1, "description": "Shell command touching paths outside workspaceRoots or system-level tools."},
+					"command":     map[string]any{"type": "string", "description": "Shell command touching paths outside workspaceRoots or system-level tools."},
+					"action":      map[string]any{"type": "string", "enum": []string{"exec", "start_bg", "poll", "send_input", "kill", "list_sessions"}, "description": "Session operation (default 'exec')."},
+					"session_id":  map[string]any{"type": "string", "description": "Optional persistent interactive shell ID or background task ID."},
+					"background":  map[string]any{"type": "boolean", "description": "Start command asynchronously in background and return sessionId immediately."},
+					"input":       map[string]any{"type": "string", "description": "Stdin text to write when action='send_input'."},
+					"raw_input":   map[string]any{"type": "boolean"},
+					"waitMs":      map[string]any{"type": "integer", "minimum": 0, "maximum": 120000},
+					"offset":      map[string]any{"type": "integer", "minimum": 0},
 					"cwd":         map[string]any{"type": "string", "description": "Optional working directory path (defaults to primary workspace root)."},
 					"shell":       map[string]any{"type": "string", "enum": []string{"auto", "pwsh", "powershell", "cmd", "gitbash", "bash", "zsh", "sh"}},
 					"timeoutMs":   map[string]any{"type": "integer", "minimum": 1000, "maximum": 120000},
@@ -286,6 +428,17 @@ func buildClaudeBridgeTools(
 				if err != nil {
 					return core.ErrorResult(err)
 				}
+				choice := core.ResolveShell(strings.ToLower(strings.TrimSpace(strArg(args, "shell"))), s.DefaultShell)
+				if shellSessions != nil {
+					if sessRes, handled := shellSessions.HandleShellSessionDispatch(cfg, args, true, cwd, choice); handled {
+						return sessRes
+					}
+				}
+
+				cmdText := strArg(args, "command")
+				if strings.TrimSpace(cmdText) == "" {
+					return core.ErrorResult(fmt.Errorf("command is required"))
+				}
 				timeoutMs := intArg(args, "timeoutMs", intArg(args, "timeout_sec", 0)*1000)
 				if timeoutMs <= 0 {
 					timeoutMs = s.CommandTimeoutMs
@@ -293,8 +446,7 @@ func buildClaudeBridgeTools(
 				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 				defer cancel()
 
-				choice := core.ResolveShell(strings.ToLower(strings.TrimSpace(strArg(args, "shell"))), s.DefaultShell)
-				exe, argv := core.BuildShellCommand(choice, strArg(args, "command"))
+				exe, argv := core.BuildShellCommand(choice, cmdText)
 				stdout, stderr, code, timedOut := runExec(ctx, exe, argv, cwd, s.HideTaskWindows)
 				return core.JSONResult(map[string]any{
 					"approvedVia": "google_gemini_native",

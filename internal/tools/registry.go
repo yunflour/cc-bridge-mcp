@@ -114,17 +114,25 @@ var (
 
 // Registry manages all deterministic built-in MCP tools plus aggregated upstream MCP tools, and implements core.MCPHandler.
 type Registry struct {
-	config    *core.RuntimeConfig
-	audit     *core.AuditLogger
-	upstreams *mcpclient.Manager
-	masking   *masking.Manager
-	byName    map[string]ToolDef
-	ordered   []ToolDef
+	config        *core.RuntimeConfig
+	audit         *core.AuditLogger
+	upstreams     *mcpclient.Manager
+	masking       *masking.Manager
+	shellSessions *ShellSessionManager
+	byName        map[string]ToolDef
+	ordered       []ToolDef
 }
 
 // SetMasking attaches a privacy masking manager to the tool registry.
 func (r *Registry) SetMasking(m *masking.Manager) {
 	r.masking = m
+}
+
+// Close releases all persistent shell sessions and background jobs owned by the registry.
+func (r *Registry) Close() {
+	if r.shellSessions != nil {
+		r.shellSessions.Close()
+	}
 }
 
 // NewRegistry constructs the MCP Registry.
@@ -137,14 +145,16 @@ func NewRegistry(
 	upstreams *mcpclient.Manager,
 	onToolsChanged func(),
 ) *Registry {
+	shellSessions := NewShellSessionManager()
 	reg := &Registry{
-		config:    cfg,
-		audit:     audit,
-		upstreams: upstreams,
+		config:        cfg,
+		audit:         audit,
+		upstreams:     upstreams,
+		shellSessions: shellSessions,
 	}
 	all := make([]ToolDef, 0, 42)
-	all = append(all, buildClaudeBridgeTools(cfg, auth, upstreams, func() *Registry { return reg }, onToolsChanged)...)
-	all = append(all, buildSystemTools(cfg, auth, audit, hub, proxy, onToolsChanged)...)
+	all = append(all, buildClaudeBridgeTools(cfg, auth, upstreams, shellSessions, func() *Registry { return reg }, onToolsChanged)...)
+	all = append(all, buildSystemTools(cfg, auth, audit, hub, proxy, shellSessions, onToolsChanged)...)
 	all = append(all, buildFilesystemTools(cfg, auth)...)
 	all = append(all, buildWindowsGuiTools(cfg, auth)...)
 	all = append(all, buildDesktopCuaTools(cfg, auth)...)
@@ -288,12 +298,17 @@ func (r *Registry) ComputeToolsHash(authCtx core.AuthContext) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// CallTool executes an MCP tool by name and logs an audit event.
+// CallTool executes an MCP tool by name (with Claude Code PreToolUse & PostToolUse hooks) and logs an audit event.
 func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthContext) core.ToolResult {
 	started := time.Now()
+	if args == nil {
+		args = map[string]any{}
+	}
 	if r.masking != nil {
 		args = r.masking.RestoreArgs(args)
 	}
+	s := r.config.State()
+
 	t, ok := r.byName[name]
 	if !ok {
 		if r.upstreams != nil {
@@ -307,7 +322,22 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 				})
 				return core.ErrorResult(err)
 			}
+			pre := core.RunClaudePreToolHooks(s, name, args)
+			if pre.Blocked {
+				r.audit.Record(core.AuditEvent{
+					Tool:       name,
+					OK:         false,
+					AuthKind:   authCtx.Kind,
+					DurationMs: time.Since(started).Milliseconds(),
+					Caller:     authCtx.CallerID,
+				})
+				return core.ErrorResult(fmt.Errorf("%s", pre.BlockReason))
+			}
+			args = pre.UpdatedArgs
 			if res, handled := r.upstreams.CallTool(name, args); handled {
+				reminders := append([]string(nil), pre.Reminders...)
+				reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
+				res = core.AttachHookRemindersToResult(res, reminders)
 				if r.masking != nil {
 					res, _, _ = r.masking.MaskToolResult(name, res)
 				}
@@ -330,7 +360,6 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 		})
 		return core.ErrorResult(fmt.Errorf("unknown tool: %s", name))
 	}
-	s := r.config.State()
 	if !isToolVisible(t.Name, s.Platform, s.AllowAgents) {
 		r.audit.Record(core.AuditEvent{
 			Tool:       name,
@@ -341,7 +370,25 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 		})
 		return core.ErrorResult(fmt.Errorf("tool %q is disabled or unavailable on this platform", name))
 	}
+
+	pre := core.RunClaudePreToolHooks(s, name, args)
+	if pre.Blocked {
+		r.audit.Record(core.AuditEvent{
+			Tool:       name,
+			OK:         false,
+			AuthKind:   authCtx.Kind,
+			DurationMs: time.Since(started).Milliseconds(),
+			Caller:     authCtx.CallerID,
+		})
+		return core.ErrorResult(fmt.Errorf("%s", pre.BlockReason))
+	}
+	args = pre.UpdatedArgs
+
 	res := t.Handler(args, authCtx)
+	reminders := append([]string(nil), pre.Reminders...)
+	reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
+	res = core.AttachHookRemindersToResult(res, reminders)
+
 	if r.masking != nil {
 		res, _, _ = r.masking.MaskToolResult(name, res)
 	}
@@ -354,3 +401,4 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 	})
 	return res
 }
+

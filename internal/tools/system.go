@@ -73,6 +73,7 @@ func buildSystemTools(
 	audit *core.AuditLogger,
 	hub *agents.Hub,
 	proxy *core.PortProxy,
+	shellSessions *ShellSessionManager,
 	onToolsChanged func(),
 ) []ToolDef {
 	return []ToolDef{
@@ -217,13 +218,15 @@ func buildSystemTools(
 					}
 					return core.JSONResult(map[string]any{"ok": true, "reloaded": reloaded, "version": s.Version})
 				case "report_issue":
+					repo := core.UpdateRepo()
 					return core.JSONResult(map[string]any{
 						"ok":        true,
-						"issuesUrl": "https://github.com/x500x/local-mcp-go/issues/new",
+						"issuesUrl": "https://github.com/" + repo + "/issues/new",
 						"version":   s.Version,
 						"platform":  s.Platform,
 					})
 				default:
+					repo := core.UpdateRepo()
 					return core.JSONResult(map[string]any{
 						"ok":           true,
 						"name":         s.ServerName,
@@ -233,9 +236,9 @@ func buildSystemTools(
 						"deviceId":     s.DeviceID,
 						"deviceName":   s.DeviceName,
 						"publicMcpUrl": s.PublicMcpURL,
-						"homepage":     "https://localmcp.net",
-						"repository":   "https://github.com/ssesweb/local-mcp",
-						"author":       "Tong Li (QuietPhoenix)",
+						"homepage":     "https://github.com/" + repo,
+						"repository":   "https://github.com/" + repo,
+						"author":       "yunflour & cc-bridge-mcp contributors",
 						"stats":        audit.Stats(),
 					})
 				}
@@ -287,13 +290,19 @@ func buildSystemTools(
 		},
 		{
 			Name:        "run_shell",
-			Description: "Run shell script.",
+			Description: "Run shell script (one-shot by default; pass session_id to persist cwd/env/conda across calls, or background=true + action='poll'|'send_input'|'kill'|'list_sessions' for long-running/interactive tasks).",
 			Destructive: true,
 			InputSchema: map[string]any{
-				"type":     "object",
-				"required": []string{"command"},
+				"type": "object",
 				"properties": map[string]any{
-					"command":     map[string]any{"type": "string", "minLength": 1},
+					"command":     map[string]any{"type": "string", "description": "Shell command to execute (required for action='exec' / 'start_bg')."},
+					"action":      map[string]any{"type": "string", "enum": []string{"exec", "start_bg", "poll", "send_input", "kill", "list_sessions"}, "description": "Session operation (default 'exec')."},
+					"session_id":  map[string]any{"type": "string", "description": "Optional persistent interactive shell ID (e.g. 'main') or background task ID."},
+					"background":  map[string]any{"type": "boolean", "description": "Start command asynchronously in background and return sessionId immediately."},
+					"input":       map[string]any{"type": "string", "description": "Stdin text to write when action='send_input'."},
+					"raw_input":   map[string]any{"type": "boolean", "description": "When true, do not auto-append newline on action='send_input'."},
+					"waitMs":      map[string]any{"type": "integer", "minimum": 0, "maximum": 120000, "description": "Max milliseconds to wait for output on persistent/background/poll/send_input calls."},
+					"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "Optional byte offset for incremental log reading on action='poll'."},
 					"cwd":         map[string]any{"type": "string"},
 					"workdir":     map[string]any{"type": "string"},
 					"shell":       map[string]any{"type": "string", "enum": []string{"auto", "pwsh", "powershell", "cmd", "gitbash", "bash", "zsh", "sh", "shizuku", "adb"}},
@@ -320,10 +329,22 @@ func buildSystemTools(
 				if err != nil {
 					return core.ErrorResult(err)
 				}
-				if err := cfg.CheckShellInsideWorkspace(strArg(args, "command")); err != nil {
+				shellArg := strings.ToLower(strings.TrimSpace(strArg(args, "shell")))
+				choice := core.ResolveShell(shellArg, s.DefaultShell)
+
+				if shellSessions != nil && androidBridgeURL() == "" && shellArg != "shizuku" && shellArg != "adb" {
+					if sessRes, handled := shellSessions.HandleShellSessionDispatch(cfg, args, false, cwd, choice); handled {
+						return sessRes
+					}
+				}
+
+				cmdText := strArg(args, "command")
+				if strings.TrimSpace(cmdText) == "" {
+					return core.ErrorResult(fmt.Errorf("command is required"))
+				}
+				if err := cfg.CheckShellInsideWorkspace(cmdText); err != nil {
 					return core.ErrorResult(err)
 				}
-				shellArg := strings.ToLower(strings.TrimSpace(strArg(args, "shell")))
 				timeoutMs := intArg(args, "timeoutMs", s.CommandTimeoutMs)
 				timeout := time.Duration(timeoutMs) * time.Millisecond
 				ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -340,7 +361,7 @@ func buildSystemTools(
 						hcancel()
 					}
 					if wantShizuku || autoShizuku {
-						res, err := callAndroidBridgeShizukuExec(ctx, []string{"sh", "-c", strArg(args, "command")}, cwd, timeoutMs)
+						res, err := callAndroidBridgeShizukuExec(ctx, []string{"sh", "-c", cmdText}, cwd, timeoutMs)
 						if err != nil {
 							return core.ErrorResult(err)
 						}
@@ -359,8 +380,7 @@ func buildSystemTools(
 					return core.ErrorResult(fmt.Errorf("shizuku/adb shell is only supported in the Android LocalMCP app"))
 				}
 
-				choice := core.ResolveShell(shellArg, s.DefaultShell)
-				exe, argv := core.BuildShellCommand(choice, strArg(args, "command"))
+				exe, argv := core.BuildShellCommand(choice, cmdText)
 				stdout, stderr, code, timedOut := runExec(ctx, exe, argv, cwd, s.HideTaskWindows)
 				return core.JSONResult(map[string]any{
 					"shell":    choice.Name,

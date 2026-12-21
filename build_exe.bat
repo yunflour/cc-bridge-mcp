@@ -8,17 +8,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [2/2] 正在编译单文件便携版 claude-bridge-mcp.exe (Windows x64)...
+echo [2/2] 正在编译无黑框便携版 claude-bridge-mcp.exe (Windows x64 GUI 子系统)...
 set CGO_ENABLED=0
 set GOOS=windows
 set GOARCH=amd64
-go build -trimpath -ldflags="-s -w" -o claude-bridge-mcp.exe ./cmd/localmcp
+go build -trimpath -ldflags="-s -w -H=windowsgui" -o claude-bridge-mcp.exe ./cmd/localmcp
 if errorlevel 1 (
     echo [错误] 编译失败！
     exit /b 1
 )
 
 echo.
-echo [完成] 已生成单文件便携版：claude-bridge-mcp.exe
-echo 双击即可启动系统托盘与图形化控制台，所有配置与隧道组件均保存在当前文件夹内（零 C 盘污染）。
+echo [完成] 已生成单文件无终端黑框便携版：claude-bridge-mcp.exe
+echo 双击即可静默驻留系统托盘并打开图形化控制台（实时日志直接在后台查看，零 C 盘污染）。
 endlocal

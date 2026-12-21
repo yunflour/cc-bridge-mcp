@@ -26,28 +26,42 @@ type ClaudePromptDoc struct {
 
 // ClaudePluginSummary describes an active (installed & enabled) Claude Code plugin (.claude-plugin/plugin.json).
 type ClaudePluginSummary struct {
-	ID          string   `json:"id,omitempty"`
-	Name        string   `json:"name"`
-	Version     string   `json:"version,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Scope       string   `json:"scope"`
-	SkillsCount int      `json:"skillsCount"`
-	HasMCP      bool     `json:"hasMcp"`
-	MCPFiles    []string `json:"-"`
-	Dir         string   `json:"-"`
-	DataDir     string   `json:"-"`
+	ID            string   `json:"id,omitempty"`
+	Name          string   `json:"name"`
+	Version       string   `json:"version,omitempty"`
+	Description   string   `json:"description,omitempty"`
+	Scope         string   `json:"scope"`
+	SkillsCount   int      `json:"skillsCount"`
+	CommandsCount int      `json:"commandsCount,omitempty"`
+	AgentsCount   int      `json:"agentsCount,omitempty"`
+	HasMCP        bool     `json:"hasMcp"`
+	MCPFiles      []string `json:"-"`
+	Dir           string   `json:"-"`
+	DataDir       string   `json:"-"`
 }
 
 // ClaudeSkillEntry describes a discovered Claude Code skill or custom command with optional scripts.
 type ClaudeSkillEntry struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
+	Kind        string   `json:"kind,omitempty"` // omitted for skill, "command" for commands/*.md
 	Scope       string   `json:"scope"`
 	Source      string   `json:"source"`
-	HasScripts  bool     `json:"hasScripts"`
+	HasScripts  bool     `json:"hasScripts,omitempty"`
 	Scripts     []string `json:"scripts,omitempty"`
 	SkillFile   string   `json:"-"`
 	SkillDir    string   `json:"-"`
+}
+
+// ClaudeAgentEntry describes a discovered Claude Code subagent (agents/*.md) with its tool allowlist (no prompt body).
+type ClaudeAgentEntry struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Tools       []string `json:"tools,omitempty"`
+	Model       string   `json:"model,omitempty"`
+	Scope       string   `json:"scope"`
+	Source      string   `json:"source"`
+	AgentFile   string   `json:"-"`
 }
 
 // ClaudeEnvSnapshot summarizes all live Claude Code assets visible from the current workspace.
@@ -56,6 +70,7 @@ type ClaudeEnvSnapshot struct {
 	PromptDocuments []ClaudePromptDoc     `json:"promptDocuments"`
 	Plugins         []ClaudePluginSummary `json:"plugins"`
 	Skills          []ClaudeSkillEntry    `json:"skills"`
+	Agents          []ClaudeAgentEntry    `json:"agents,omitempty"`
 }
 
 // ClaudeMergedSettings holds merged settings from ~/.claude/settings.json, <workspace>/.claude/settings.json,
@@ -291,14 +306,35 @@ func ResolveClaudeMCPOAuthBearer(serverName, serverURL string) string {
 	return ""
 }
 
-// ParseRichSkillFrontmatter extracts YAML frontmatter name & description, supporting multi-line folded/block scalars.
+// MaxSkillDescriptionBytes sets a generous ceiling (8 KB UTF-8, ~2700+ Chinese chars or ~8000+ ASCII chars)
+// so full SKILL.md descriptions—including bilingual colloquial triggers and "Do not use for..." boundaries—are preserved intact.
+const MaxSkillDescriptionBytes = 8192
+
+func unquoteYAMLScalar(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 {
+		if s[0] == '"' && s[len(s)-1] == '"' {
+			inner := s[1 : len(s)-1]
+			r := strings.NewReplacer(`\"`, `"`, `\\`, `\`, `\n`, "\n", `\t`, "\t")
+			return strings.TrimSpace(r.Replace(inner))
+		}
+		if s[0] == '\'' && s[len(s)-1] == '\'' {
+			inner := s[1 : len(s)-1]
+			return strings.TrimSpace(strings.ReplaceAll(inner, `''`, `'`))
+		}
+	}
+	return s
+}
+
+// ParseRichSkillFrontmatter extracts YAML frontmatter name & description, supporting single-line,
+// quoted, flow-wrapped, and multi-line folded/literal block scalars (>, >-, |, |-) with blank lines.
 func ParseRichSkillFrontmatter(raw string) (name, desc string) {
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
 	if !strings.HasPrefix(text, "---\n") {
 		for _, line := range strings.Split(text, "\n") {
 			l := strings.TrimSpace(line)
 			if l != "" && !strings.HasPrefix(l, "#") {
-				cut, _ := TruncateUTF8Bytes(l, 180)
+				cut, _ := TruncateUTF8Bytes(l, 1024)
 				return "", cut
 			}
 		}
@@ -309,34 +345,95 @@ func ParseRichSkillFrontmatter(raw string) (name, desc string) {
 		return "", ""
 	}
 	fmBlock := text[4 : 4+endIdx]
-	var descParts []string
-	inMultilineDesc := false
+
+	activeKey := ""
+	descStyle := "flow" // "flow" | "folded" | "literal"
+	var descLines []string
+
 	for _, line := range strings.Split(fmBlock, "\n") {
-		if inMultilineDesc {
-			if strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "\t") {
-				descParts = append(descParts, strings.TrimSpace(line))
+		trimmed := strings.TrimSpace(line)
+		isIndented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+
+		if activeKey == "description" {
+			if trimmed == "" {
+				// Blank lines inside a multi-line YAML scalar do not terminate the scalar
+				descLines = append(descLines, "")
 				continue
 			}
-			inMultilineDesc = false
+			if isIndented {
+				descLines = append(descLines, trimmed)
+				continue
+			}
+			activeKey = ""
+		} else if isIndented || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
 		}
+
 		colon := strings.IndexByte(line, ':')
 		if colon <= 0 {
 			continue
 		}
 		key := strings.TrimSpace(line[:colon])
-		val := strings.Trim(strings.TrimSpace(line[colon+1:]), `"'`)
+		rawVal := strings.TrimSpace(line[colon+1:])
+
 		switch key {
 		case "name":
-			name = val
+			name = unquoteYAMLScalar(rawVal)
+			activeKey = "name"
 		case "description":
-			if val == ">" || val == ">-" || val == "|" || val == "|-" || val == "" {
-				inMultilineDesc = true
-			} else {
-				descParts = append(descParts, val)
+			activeKey = "description"
+			descLines = nil
+			switch rawVal {
+			case ">", ">-", ">+":
+				descStyle = "folded"
+			case "|", "|-", "|+":
+				descStyle = "literal"
+			case "":
+				descStyle = "folded"
+			default:
+				descStyle = "flow"
+				descLines = append(descLines, rawVal)
 			}
+		default:
+			activeKey = key
 		}
 	}
-	desc, _ = TruncateUTF8Bytes(strings.Join(descParts, " "), 240)
+
+	if len(descLines) > 0 {
+		// Trim leading/trailing empty lines
+		for len(descLines) > 0 && descLines[0] == "" {
+			descLines = descLines[1:]
+		}
+		for len(descLines) > 0 && descLines[len(descLines)-1] == "" {
+			descLines = descLines[:len(descLines)-1]
+		}
+		var joined string
+		if descStyle == "literal" {
+			joined = strings.Join(descLines, "\n")
+		} else {
+			// Fold consecutive non-empty lines with spaces while preserving paragraph breaks
+			var paras []string
+			var cur []string
+			for _, dl := range descLines {
+				if dl == "" {
+					if len(cur) > 0 {
+						paras = append(paras, strings.Join(cur, " "))
+						cur = nil
+					}
+				} else {
+					cur = append(cur, dl)
+				}
+			}
+			if len(cur) > 0 {
+				paras = append(paras, strings.Join(cur, " "))
+			}
+			joined = strings.Join(paras, "\n")
+			if descStyle == "flow" {
+				joined = unquoteYAMLScalar(joined)
+			}
+		}
+		desc, _ = TruncateUTF8Bytes(strings.TrimSpace(joined), MaxSkillDescriptionBytes)
+	}
 	return name, desc
 }
 
@@ -402,6 +499,22 @@ func loadPluginSummaryFromRoot(pluginRoot, pluginID, scope, cHome string, enable
 			}
 		}
 	}
+	cmdCnt := 0
+	if entries, err := os.ReadDir(filepath.Join(pluginRoot, "commands")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				cmdCnt++
+			}
+		}
+	}
+	agentCnt := 0
+	if entries, err := os.ReadDir(filepath.Join(pluginRoot, "agents")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && !strings.HasPrefix(e.Name(), ".") && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				agentCnt++
+			}
+		}
+	}
 
 	var mcpFiles []string
 	mcpCand := filepath.Join(pluginRoot, ".mcp.json")
@@ -422,16 +535,18 @@ func loadPluginSummaryFromRoot(pluginRoot, pluginID, scope, cHome string, enable
 	}
 
 	return ClaudePluginSummary{
-		ID:          effID,
-		Name:        manifest.Name,
-		Version:     manifest.Version,
-		Description: manifest.Description,
-		Scope:       scope,
-		SkillsCount: skillCnt,
-		HasMCP:      len(mcpFiles) > 0,
-		MCPFiles:    mcpFiles,
-		Dir:         pluginRoot,
-		DataDir:     dataDir,
+		ID:            effID,
+		Name:          manifest.Name,
+		Version:       manifest.Version,
+		Description:   manifest.Description,
+		Scope:         scope,
+		SkillsCount:   skillCnt + cmdCnt + agentCnt,
+		CommandsCount: cmdCnt,
+		AgentsCount:   agentCnt,
+		HasMCP:        len(mcpFiles) > 0,
+		MCPFiles:      mcpFiles,
+		Dir:           pluginRoot,
+		DataDir:       dataDir,
 	}, true
 }
 
@@ -733,7 +848,68 @@ func ScanInactiveClaudePluginMCPFiles(roots []string) []string {
 	return out
 }
 
-// ScanClaudeSkills scans workspace skills/commands, active plugin-bundled skills, and global ~/.claude skills/commands.
+// ParseAgentFrontmatter extracts name, description, model, and tools allowlist from an agents/*.md file.
+func ParseAgentFrontmatter(raw string) (name, desc, model string, tools []string) {
+	name, desc = ParseRichSkillFrontmatter(raw)
+	text := strings.ReplaceAll(raw, "\r\n", "\n")
+	if !strings.HasPrefix(text, "---\n") {
+		return name, desc, "", nil
+	}
+	endIdx := strings.Index(text[4:], "\n---")
+	if endIdx < 0 {
+		return name, desc, "", nil
+	}
+	fmBlock := text[4 : 4+endIdx]
+	inToolsList := false
+	addToolTokens := func(s string) {
+		s = strings.TrimSpace(strings.Trim(strings.TrimSpace(s), "[]"))
+		for _, part := range strings.Split(s, ",") {
+			tok := unquoteYAMLScalar(part)
+			if tok != "" {
+				tools = append(tools, tok)
+			}
+		}
+	}
+	for _, line := range strings.Split(fmBlock, "\n") {
+		trimmed := strings.TrimSpace(line)
+		isIndented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		if inToolsList {
+			if strings.HasPrefix(trimmed, "- ") {
+				tok := unquoteYAMLScalar(strings.TrimPrefix(trimmed, "- "))
+				if tok != "" {
+					tools = append(tools, tok)
+				}
+				continue
+			}
+			if isIndented || trimmed == "" {
+				continue
+			}
+			inToolsList = false
+		}
+		if isIndented || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:colon])
+		val := strings.TrimSpace(line[colon+1:])
+		switch key {
+		case "model":
+			model = unquoteYAMLScalar(val)
+		case "tools", "allowed-tools", "allowedTools":
+			if val == "" {
+				inToolsList = true
+			} else {
+				addToolTokens(val)
+			}
+		}
+	}
+	return name, desc, model, tools
+}
+
+// ScanClaudeSkills scans workspace skills/commands, active plugin-bundled skills/commands, and global ~/.claude skills/commands.
 func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 	disabledSet := make(map[string]bool, len(s.DisabledSkills))
 	for _, d := range s.DisabledSkills {
@@ -741,10 +917,11 @@ func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 	}
 
 	type scanTarget struct {
-		dir    string
-		scope  string
-		source string
-		isCmd  bool
+		dir       string
+		scope     string
+		source    string
+		isCmd     bool
+		cmdPrefix string
 	}
 	var targets []scanTarget
 
@@ -754,25 +931,34 @@ func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 			continue
 		}
 		targets = append(targets,
-			scanTarget{filepath.Join(clean, ".claude", "skills"), "workspace", ".claude/skills", false},
-			scanTarget{filepath.Join(clean, ".agents", "skills"), "workspace", ".agents/skills", false},
-			scanTarget{filepath.Join(clean, ".claude", "commands"), "workspace", ".claude/commands", true},
+			scanTarget{filepath.Join(clean, ".claude", "skills"), "workspace", ".claude/skills", false, ""},
+			scanTarget{filepath.Join(clean, ".agents", "skills"), "workspace", ".agents/skills", false, ""},
+			scanTarget{filepath.Join(clean, ".claude", "commands"), "workspace", ".claude/commands", true, ""},
 		)
 	}
 
 	for _, p := range ScanClaudePlugins(s.AllowedRoots) {
-		targets = append(targets, scanTarget{
-			dir:    filepath.Join(p.Dir, "skills"),
-			scope:  "plugin:" + p.Scope,
-			source: "plugin/" + p.Name,
-			isCmd:  false,
-		})
+		targets = append(targets,
+			scanTarget{
+				dir:    filepath.Join(p.Dir, "skills"),
+				scope:  "plugin:" + p.Scope,
+				source: "plugin/" + p.Name,
+				isCmd:  false,
+			},
+			scanTarget{
+				dir:       filepath.Join(p.Dir, "commands"),
+				scope:     "plugin:" + p.Scope,
+				source:    "plugin/" + p.Name,
+				isCmd:     true,
+				cmdPrefix: p.Name + ":",
+			},
+		)
 	}
 
 	if cHome := ResolveClaudeHome(); cHome != "" {
 		targets = append(targets,
-			scanTarget{filepath.Join(cHome, "skills"), "global", "~/.claude/skills", false},
-			scanTarget{filepath.Join(cHome, "commands"), "global", "~/.claude/commands", true},
+			scanTarget{filepath.Join(cHome, "skills"), "global", "~/.claude/skills", false, ""},
+			scanTarget{filepath.Join(cHome, "commands"), "global", "~/.claude/commands", true, ""},
 		)
 	}
 
@@ -797,7 +983,7 @@ func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 		}
 		for _, e := range entries {
 			if t.isCmd {
-				if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
 					continue
 				}
 				mdFile := filepath.Join(t.dir, e.Name())
@@ -810,12 +996,16 @@ func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 				if fmName == "" {
 					fmName = baseName
 				}
+				if t.cmdPrefix != "" && !strings.Contains(fmName, ":") {
+					fmName = t.cmdPrefix + fmName
+				}
 				if fmDesc == "" {
-					fmDesc = "Claude command (" + baseName + ")"
+					fmDesc = "Claude command (" + fmName + ")"
 				}
 				addEntry(ClaudeSkillEntry{
 					Name:        fmName,
 					Description: fmDesc,
+					Kind:        "command",
 					Scope:       t.scope,
 					Source:      t.source,
 					SkillFile:   mdFile,
@@ -859,13 +1049,18 @@ func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 		}
 	}
 
-	// Also merge any active skills from general LocalMCP catalog discovery
+	// Merge external ecosystem skills (skipping agent definitions, which live in ScanClaudeAgents)
 	_, genSkills := DiscoverSkills(s)
 	for _, gs := range genSkills {
 		if gs.Disabled && !s.AutoEnableSkills {
 			continue
 		}
-		if disabledSet[strings.ToLower(gs.Name)] {
+		lowerName := strings.ToLower(gs.Name)
+		if disabledSet[lowerName] {
+			continue
+		}
+		if gs.Source == "claude-agents" || gs.Source == "workspace-claude-agents" ||
+			strings.HasPrefix(lowerName, "agent:") || strings.Contains(lowerName, ":agent:") {
 			continue
 		}
 		var scripts []string
@@ -896,14 +1091,108 @@ func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
 	return out
 }
 
-// FindClaudeSkill looks up a skill by name or folder name.
+// ScanClaudeAgents scans workspace .claude/agents/*.md, active plugin agents/*.md, and global ~/.claude/agents/*.md,
+// returning lightweight Subagent entries (name + description + tools allowlist, excluding prompt body).
+func ScanClaudeAgents(s ConfigState) []ClaudeAgentEntry {
+	type agentTarget struct {
+		dir    string
+		scope  string
+		source string
+		prefix string
+	}
+	var targets []agentTarget
+	for _, r := range s.AllowedRoots {
+		clean := filepath.Clean(strings.TrimSpace(r))
+		if clean == "" || filepath.Dir(clean) == clean {
+			continue
+		}
+		targets = append(targets, agentTarget{
+			dir:    filepath.Join(clean, ".claude", "agents"),
+			scope:  "workspace",
+			source: ".claude/agents",
+		})
+	}
+	for _, p := range ScanClaudePlugins(s.AllowedRoots) {
+		targets = append(targets, agentTarget{
+			dir:    filepath.Join(p.Dir, "agents"),
+			scope:  "plugin:" + p.Scope,
+			source: "plugin/" + p.Name + "/agents",
+			prefix: p.Name + ":",
+		})
+	}
+	if cHome := ResolveClaudeHome(); cHome != "" {
+		targets = append(targets, agentTarget{
+			dir:    filepath.Join(cHome, "agents"),
+			scope:  "global",
+			source: "~/.claude/agents",
+		})
+	}
+
+	byName := make(map[string]ClaudeAgentEntry)
+	var order []string
+	for _, t := range targets {
+		entries, err := os.ReadDir(t.dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				continue
+			}
+			mdFile := filepath.Join(t.dir, e.Name())
+			raw, err := os.ReadFile(mdFile)
+			if err != nil {
+				continue
+			}
+			baseName := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+			aName, aDesc, aModel, aTools := ParseAgentFrontmatter(string(raw))
+			if aName == "" {
+				aName = baseName
+			}
+			if t.prefix != "" && !strings.Contains(aName, ":") {
+				aName = t.prefix + aName
+			}
+			key := strings.ToLower(aName)
+			if _, dup := byName[key]; dup {
+				continue
+			}
+			byName[key] = ClaudeAgentEntry{
+				Name:        aName,
+				Description: aDesc,
+				Tools:       aTools,
+				Model:       aModel,
+				Scope:       t.scope,
+				Source:      t.source,
+				AgentFile:   mdFile,
+			}
+			order = append(order, key)
+		}
+	}
+	sort.Strings(order)
+	out := make([]ClaudeAgentEntry, 0, len(order))
+	for _, k := range order {
+		out = append(out, byName[k])
+	}
+	return out
+}
+
+// FindClaudeSkill looks up a skill or command by exact name, plugin:command name, short command name, or folder name.
 func FindClaudeSkill(s ConfigState, name string) (*ClaudeSkillEntry, bool) {
-	target := strings.TrimSpace(name)
+	target := strings.TrimPrefix(strings.TrimSpace(name), "/")
 	if target == "" {
 		return nil, false
 	}
-	for _, sk := range ScanClaudeSkills(s) {
-		if strings.EqualFold(sk.Name, target) || strings.EqualFold(filepath.Base(sk.SkillDir), target) {
+	all := ScanClaudeSkills(s)
+	for _, sk := range all {
+		if strings.EqualFold(sk.Name, target) || (sk.Kind != "command" && strings.EqualFold(filepath.Base(sk.SkillDir), target)) {
+			cp := sk
+			return &cp, true
+		}
+	}
+	// Fallback: match plugin:shortName when caller passes bare command name (e.g. "plan" -> "omp:plan")
+	suffix := ":" + strings.ToLower(target)
+	for _, sk := range all {
+		if strings.HasSuffix(strings.ToLower(sk.Name), suffix) {
 			cp := sk
 			return &cp, true
 		}
@@ -911,12 +1200,111 @@ func FindClaudeSkill(s ConfigState, name string) (*ClaudeSkillEntry, bool) {
 	return nil, false
 }
 
-// DiscoverClaudeEnvironment gathers CLAUDE.md, .claude/rules, MEMORY.md, plugins, and skills.
+// FindClaudeAgent looks up a subagent definition by exact name (e.g. "omp:conductor") or short name ("conductor").
+func FindClaudeAgent(s ConfigState, name string) (*ClaudeAgentEntry, bool) {
+	target := strings.TrimPrefix(strings.TrimSpace(name), "agent:")
+	if idx := strings.Index(strings.ToLower(target), ":agent:"); idx >= 0 {
+		target = target[:idx] + ":" + target[idx+len(":agent:"):]
+	}
+	if target == "" {
+		return nil, false
+	}
+	all := ScanClaudeAgents(s)
+	for _, ag := range all {
+		if strings.EqualFold(ag.Name, target) || strings.EqualFold(strings.TrimSuffix(filepath.Base(ag.AgentFile), ".md"), target) {
+			cp := ag
+			return &cp, true
+		}
+	}
+	suffix := ":" + strings.ToLower(target)
+	for _, ag := range all {
+		if strings.HasSuffix(strings.ToLower(ag.Name), suffix) {
+			cp := ag
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+func scanRulesDirRecursive(rulesDir, labelPrefix, scope string, readDoc func(label, scope, fullPath string)) {
+	st, err := os.Stat(rulesDir)
+	if err != nil || !st.IsDir() {
+		return
+	}
+	var mdFiles []string
+	_ = filepath.WalkDir(rulesDir, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != rulesDir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasPrefix(d.Name(), ".") && strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+			mdFiles = append(mdFiles, p)
+		}
+		return nil
+	})
+	sort.Strings(mdFiles)
+	for _, p := range mdFiles {
+		rel, err := filepath.Rel(rulesDir, p)
+		if err != nil {
+			rel = filepath.Base(p)
+		}
+		readDoc(labelPrefix+filepath.ToSlash(rel), scope, p)
+	}
+}
+
+func collectAncestorDirsToRepoRoot(wsDir string) []string {
+	var chain []string
+	cur := filepath.Clean(wsDir)
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur || filepath.Dir(parent) == parent {
+			break
+		}
+		chain = append(chain, parent)
+		if st, err := os.Stat(filepath.Join(parent, ".git")); err == nil && (st.IsDir() || !st.IsDir()) {
+			break
+		}
+		cur = parent
+	}
+	// Reverse so outer repo root comes before nested child workspace (matching Claude Code precedence)
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	return chain
+}
+
+var claudeAtImportRe = regexp.MustCompile(`^@([^\s` + "`" + `"'<>]+\.md)\s*$`)
+
+// DiscoverClaudeEnvironment gathers user & workspace CLAUDE.md (including ancestor repo roots and safe @imports),
+// recursive .claude/rules/**/*.md, MEMORY.md indexes, active plugins, skills/commands, and subagents.
 func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 	var docs []ClaudePromptDoc
 	seenPaths := make(map[string]bool)
+	cHome := ResolveClaudeHome()
 
-	readDoc := func(label, scope, fullPath string) {
+	isSafeImportTarget := func(target string) bool {
+		if cHome != "" && IsPathInside(cHome, target) {
+			return true
+		}
+		for _, r := range s.AllowedRoots {
+			clean := filepath.Clean(strings.TrimSpace(r))
+			if clean != "" && IsPathInside(clean, target) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var readDoc func(label, scope, fullPath string, depth int)
+	readDoc = func(label, scope, fullPath string, depth int) {
+		if depth > 3 {
+			return
+		}
 		clean := filepath.Clean(fullPath)
 		key := strings.ToLower(clean)
 		if seenPaths[key] {
@@ -944,17 +1332,45 @@ func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 			Path:    clean,
 			Content: text,
 		})
-	}
 
-	if cHome := ResolveClaudeHome(); cHome != "" {
-		readDoc("Global ~/.claude/CLAUDE.md", "global", filepath.Join(cHome, "CLAUDE.md"))
-		if entries, err := os.ReadDir(filepath.Join(cHome, "rules")); err == nil {
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
-					readDoc("Global rule: "+e.Name(), "global", filepath.Join(cHome, "rules", e.Name()))
+		// Follow standalone @path/to/file.md imports outside fenced code blocks (confined to ~/.claude & workspace)
+		inFence := false
+		baseDir := filepath.Dir(clean)
+		for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = !inFence
+				continue
+			}
+			if inFence {
+				continue
+			}
+			m := claudeAtImportRe.FindStringSubmatch(trimmed)
+			if len(m) != 2 {
+				continue
+			}
+			imp := m[1]
+			var cand string
+			if strings.HasPrefix(imp, "~/") || strings.HasPrefix(imp, `~\`) {
+				if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+					cand = filepath.Join(home, filepath.FromSlash(imp[2:]))
 				}
+			} else if filepath.IsAbs(imp) {
+				cand = filepath.Clean(imp)
+			} else {
+				cand = filepath.Join(baseDir, filepath.FromSlash(imp))
+			}
+			if cand != "" && isSafeImportTarget(cand) {
+				readDoc("Imported @"+imp, scope, cand, depth+1)
 			}
 		}
+	}
+
+	if cHome != "" {
+		readDoc("Global ~/.claude/CLAUDE.md", "global", filepath.Join(cHome, "CLAUDE.md"), 0)
+		scanRulesDirRecursive(filepath.Join(cHome, "rules"), "Global rule: ", "global", func(label, scope, fullPath string) {
+			readDoc(label, scope, fullPath, 0)
+		})
 	}
 
 	for _, r := range s.AllowedRoots {
@@ -962,18 +1378,28 @@ func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 		if clean == "" || filepath.Dir(clean) == clean {
 			continue
 		}
-		readDoc("Workspace CLAUDE.md", "workspace", filepath.Join(clean, "CLAUDE.md"))
-		readDoc("Workspace .claude/CLAUDE.md", "workspace", filepath.Join(clean, ".claude", "CLAUDE.md"))
-		readDoc("Workspace CLAUDE.local.md", "workspace", filepath.Join(clean, "CLAUDE.local.md"))
-		readDoc("Workspace AGENTS.md", "workspace", filepath.Join(clean, "AGENTS.md"))
-		if entries, err := os.ReadDir(filepath.Join(clean, ".claude", "rules")); err == nil {
-			for _, e := range entries {
-				if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
-					readDoc("Workspace rule: "+e.Name(), "workspace", filepath.Join(clean, ".claude", "rules", e.Name()))
-				}
+		// Include ancestor CLAUDE.md up to enclosing git repo root when working in a subdirectory
+		for _, anc := range collectAncestorDirsToRepoRoot(clean) {
+			if st, err := os.Stat(filepath.Join(anc, ".git")); err == nil && st != nil {
+				readDoc("Repo root CLAUDE.md", "workspace", filepath.Join(anc, "CLAUDE.md"), 0)
+				readDoc("Repo root .claude/CLAUDE.md", "workspace", filepath.Join(anc, ".claude", "CLAUDE.md"), 0)
 			}
 		}
-		readDoc("Workspace .claude/agent-memory/MEMORY.md", "workspace", filepath.Join(clean, ".claude", "agent-memory", "MEMORY.md"))
+		readDoc("Workspace CLAUDE.md", "workspace", filepath.Join(clean, "CLAUDE.md"), 0)
+		readDoc("Workspace .claude/CLAUDE.md", "workspace", filepath.Join(clean, ".claude", "CLAUDE.md"), 0)
+		readDoc("Workspace CLAUDE.local.md", "workspace", filepath.Join(clean, "CLAUDE.local.md"), 0)
+		readDoc("Workspace AGENTS.md", "workspace", filepath.Join(clean, "AGENTS.md"), 0)
+		scanRulesDirRecursive(filepath.Join(clean, ".claude", "rules"), "Workspace rule: ", "workspace", func(label, scope, fullPath string) {
+			readDoc(label, scope, fullPath, 0)
+		})
+		readDoc("Workspace .claude/agent-memory/MEMORY.md", "workspace", filepath.Join(clean, ".claude", "agent-memory", "MEMORY.md"), 0)
+		if cHome != "" {
+			// Also check Claude Code's native ~/.claude/projects/<encoded-cwd>/memory/MEMORY.md index
+			enc := pluginDataIDSanitizeRe.ReplaceAllString(clean, "-")
+			if enc != "" {
+				readDoc("Claude Project MEMORY.md", "workspace", filepath.Join(cHome, "projects", enc, "memory", "MEMORY.md"), 0)
+			}
+		}
 	}
 
 	return ClaudeEnvSnapshot{
@@ -981,5 +1407,6 @@ func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 		PromptDocuments: docs,
 		Plugins:         ScanClaudePlugins(s.AllowedRoots),
 		Skills:          ScanClaudeSkills(s),
+		Agents:          ScanClaudeAgents(s),
 	}
 }

@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -525,3 +526,670 @@ func TestSubMCPMarketplaceFilteringEnvExpansionOAuthAndSelfHealing(t *testing.T)
 	}
 	t.Fatalf("manager state did not converge as expected: %+v", mgr.Snapshots())
 }
+
+func TestOwnRepoUpdateNoUpstreamFallbackAndClaudeEnvCatalog(t *testing.T) {
+	if core.DefaultUpdateRepo != "yunflour/cc-bridge-mcp" {
+		t.Fatalf("expected DefaultUpdateRepo=yunflour/cc-bridge-mcp, got %q", core.DefaultUpdateRepo)
+	}
+
+	// Mock GitHub API returning 404 (no Releases published yet on yunflour/cc-bridge-mcp):
+	// must NOT fall back to ssesweb/local-mcp or x500x/local-mcp-go, and must report OK=true, HasUpdate=false!
+	hitPaths := []string{}
+	mockGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPaths = append(hitPaths, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer mockGH.Close()
+
+	t.Setenv("LOCALMCP_UPDATE_REPO", "")
+	t.Setenv("LOCALMCP_UPDATE_API_BASE", mockGH.URL)
+	st := core.CheckSelfUpdate(context.Background())
+	if !st.OK || st.HasUpdate || st.Repo != "yunflour/cc-bridge-mcp" {
+		t.Fatalf("expected clean up-to-date status for empty repo releases, got %+v", st)
+	}
+	for _, p := range hitPaths {
+		if strings.Contains(p, "ssesweb") || strings.Contains(p, "x500x") {
+			t.Fatalf("must never query upstream fallback repos, hit %q", p)
+		}
+	}
+
+	// Mock upstream sub-MCP carrying a sensitive header in config: claude_env must expose
+	// name + description catalog + describeTool schema WITHOUT leaking config headers/env!
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		method, _ := req["method"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		switch method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"protocolVersion": "2024-11-05",
+					"capabilities":    map[string]any{},
+					"serverInfo":      map[string]any{"name": "ocr-sub", "version": "1.0"},
+					"instructions":    "OCR server global overview for layout parsing",
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req["id"],
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "recognize_page",
+							"description": "Run OCR layout & text recognition on an image or PDF page\n\nArgs:\n  image_path: path to input page",
+							"inputSchema": map[string]any{
+								"type":       "object",
+								"required":   []string{"image_path"},
+								"properties": map[string]any{"image_path": map[string]any{"type": "string"}},
+							},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer subSrv.Close()
+
+	wsDir := t.TempDir()
+	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+
+	wsMCP, _ := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"ocr": map[string]any{
+				"type":    "http",
+				"url":     subSrv.URL,
+				"headers": map[string]string{"Authorization": "Bearer SUPER_SECRET_DO_NOT_LEAK_999"},
+			},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(wsDir, ".mcp.json"), wsMCP, 0o600)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"AUTO_SYNC_CLAUDE_MCP":   "1",
+		"SECRET_KEY":             "cat-test-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// Wait for sub-MCP connection
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(srv.Upstreams.Catalog()) == 1 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Verify localmcp_info repository points to yunflour/cc-bridge-mcp
+	infoRes := srv.Registry.CallTool("localmcp_info", map[string]any{"action": "status"}, core.AuthContext{Kind: "secret-key"})
+	infoRaw := infoRes.Content[0].Text
+	if !strings.Contains(infoRaw, "https://github.com/yunflour/cc-bridge-mcp") || strings.Contains(infoRaw, "ssesweb/local-mcp") {
+		t.Fatalf("expected localmcp_info repository to point to yunflour/cc-bridge-mcp, got %s", infoRaw)
+	}
+
+	// Verify default claude_env (mcpMode="deferred") returns bare tool names + server instructions WITHOUT per-tool descriptions or secret headers
+	envRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, core.AuthContext{Kind: "secret-key"})
+	envRaw := envRes.Content[0].Text
+	if strings.Contains(envRaw, "SUPER_SECRET_DO_NOT_LEAK_999") {
+		t.Fatalf("claude_env leaked sub-MCP secret header: %s", envRaw)
+	}
+	if !strings.Contains(envRaw, "ocr__recognize_page") || !strings.Contains(envRaw, "OCR server global overview for layout parsing") {
+		t.Fatalf("expected claude_env deferred mode to include bare tool name + server instructions, got %s", envRaw)
+	}
+	if strings.Contains(envRaw, "Run OCR layout") {
+		t.Fatalf("expected claude_env deferred mode to omit per-tool descriptions, got %s", envRaw)
+	}
+
+	// Verify claude_env(mcpMode="summary") includes 1-line summary while stripping Args: parameter block
+	sumRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false, "mcpMode": "summary"}, core.AuthContext{Kind: "secret-key"})
+	sumRaw := sumRes.Content[0].Text
+	if !strings.Contains(sumRaw, "Run OCR layout") || strings.Contains(sumRaw, "path to input page") {
+		t.Fatalf("expected summary mode to keep 1-line purpose and strip Args block, got %s", sumRaw)
+	}
+
+	// Verify claude_env(describeTool="ocr__recognize_page") returns full description + inputSchema on demand (ToolSearch parity)
+	descRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "describeTool": "ocr__recognize_page"}, core.AuthContext{Kind: "secret-key"})
+	descRaw := descRes.Content[0].Text
+	if !strings.Contains(descRaw, "image_path") || !strings.Contains(descRaw, "Run OCR layout") {
+		t.Fatalf("expected claude_env describeTool to return full description + inputSchema properties, got %s", descRaw)
+	}
+}
+
+func TestLongBilingualSkillDescriptionsPreservedUntruncated(t *testing.T) {
+	wsDir := t.TempDir()
+	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+
+	// 1. Global ~/.claude/skills/verified-literature-bank with >500 chars, English intro + Chinese colloquial triggers + "Do not use for..."
+	litDir := filepath.Join(fakeClaudeHome, "skills", "verified-literature-bank")
+	_ = os.MkdirAll(litDir, 0o755)
+	litSkillMD := `---
+name: verified-literature-bank
+description: >-
+  Build a persistent, outline-mapped, journal-formatted verified literature dossier (VERIFIED_LITERATURE_BANK.md) before drafting a manuscript. Use this skill whenever the user has a paper outline or section framework and wants to proactively collect, cross-verify, and map real peer-reviewed references before writing.
+
+  Triggers: "动笔前先把文献找完", "按大纲建个文献库", "先把每节参考文献核实好".
+  Do not use for single-paper PDF summarization or post-draft grammar polishing.
+---
+# Verified Literature Bank
+`
+	_ = os.WriteFile(filepath.Join(litDir, "SKILL.md"), []byte(litSkillMD), 0o644)
+
+	// 2. Global ~/.claude/skills/chinese-engineering-paper-workflow using flow-wrapped YAML scalar
+	engDir := filepath.Join(fakeClaudeHome, "skills", "chinese-engineering-paper-workflow")
+	_ = os.MkdirAll(engDir, 0o755)
+	engSkillMD := `---
+name: chinese-engineering-paper-workflow
+description: End-to-end workflow for Chinese and SCI engineering research manuscripts covering methodology formulation, benchmark tables, figure captioning, and reviewer rebuttal preparation.
+  Use when the user mentions "工科论文全流程", "中文核心或SCI工科初稿", or structured engineering manuscript drafting. Do not use for casual blog posts or fiction writing.
+---
+# Chinese Engineering Paper Workflow
+`
+	_ = os.WriteFile(filepath.Join(engDir, "SKILL.md"), []byte(engSkillMD), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"AUTO_ENABLE_SKILLS":     "1",
+		"SECRET_KEY":             "long-desc-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	for _, toolName := range []string{"claude_env", "skill_hub", "local_skills"} {
+		args := map[string]any{}
+		if toolName == "claude_env" {
+			args["syncMcp"] = false
+			args["includePrompts"] = false
+		} else {
+			args["action"] = "list"
+		}
+		res := srv.Registry.CallTool(toolName, args, core.AuthContext{Kind: "secret-key"})
+		if res.IsError {
+			t.Fatalf("%s failed: %+v", toolName, res)
+		}
+		out := res.Content[0].Text
+		for _, mustHave := range []string{
+			"动笔前先把文献找完",
+			"按大纲建个文献库",
+			"Do not use for single-paper PDF summarization",
+			"工科论文全流程",
+			"Do not use for casual blog posts",
+		} {
+			if !strings.Contains(out, mustHave) {
+				t.Fatalf("%s truncated or lost %q in skill description:\n%s", toolName, mustHave, out)
+			}
+		}
+	}
+}
+
+func TestClaudeCodeNativeParityOmpCommandsAgentsAndRules(t *testing.T) {
+	baseTmp := t.TempDir()
+	fakeClaudeHome := filepath.Join(baseTmp, ".claude")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+
+	// 1. Nested git repo root + child workspace directory + @import + recursive .claude/rules/**/*.md
+	repoRoot := filepath.Join(baseTmp, "monorepo")
+	wsDir := filepath.Join(repoRoot, "packages", "webapp")
+	_ = os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "docs"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, ".claude", "rules", "backend"), 0o755)
+
+	_ = os.WriteFile(filepath.Join(repoRoot, "CLAUDE.md"), []byte("# Monorepo Root Policy\nAlways run go vet before commit.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "docs", "style.md"), []byte("# Imported Style Guide\nIMPORTED_STYLE_SENTINEL_OK\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "CLAUDE.md"), []byte("# Webapp Instructions\n@docs/style.md\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, ".claude", "rules", "backend", "auth.md"), []byte("# Nested Auth Rule\nRECURSIVE_RULE_AUTH_SENTINEL\n"), 0o644)
+
+	// 2. Global ~/.claude/CLAUDE.md (~8 KB) with tail sentinel + custom global skill with Chinese triggers
+	globalClaudeBody := "# Global User Instructions\n" + strings.Repeat("Follow strict academic verification and plain-language explanations.\n", 110) + "GLOBAL_CLAUDE_MD_TAIL_MARKER_100_PERCENT_INTACT\n"
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "CLAUDE.md"), []byte(globalClaudeBody), 0o644)
+
+	customSkillDir := filepath.Join(fakeClaudeHome, "skills", "custom-research-guard")
+	_ = os.MkdirAll(customSkillDir, 0o755)
+	_ = os.WriteFile(filepath.Join(customSkillDir, "SKILL.md"), []byte("---\nname: custom-research-guard\ndescription: >-\n  Custom user research skill with long description. "+strings.Repeat("Academic verification rule. ", 10)+"自定义长触发词完整保留_末尾哨兵\n---\n# Body\n"), 0o644)
+
+	// 3. Install & enable `omp` plugin with commands/*.md + agents/*.md (no skills/ folder!)
+	ompRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "omp-market", "omp", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(ompRoot, ".claude-plugin"), 0o755)
+	_ = os.MkdirAll(filepath.Join(ompRoot, "commands"), 0o755)
+	_ = os.MkdirAll(filepath.Join(ompRoot, "agents"), 0o755)
+	_ = os.WriteFile(filepath.Join(ompRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"omp","version":"1.0.0","description":"Oh-My-Paper research workflow plugin"}`), 0o644)
+	for _, cmdName := range []string{"delegate", "experiment", "ideate", "plan", "review", "setup", "survey", "sync", "write"} {
+		cmdContent := "---\ndescription: OMP " + cmdName + " workflow command for structured research\n---\n# OMP Command Body for " + cmdName + "\nExecute step-by-step " + cmdName + ".\n"
+		_ = os.WriteFile(filepath.Join(ompRoot, "commands", cmdName+".md"), []byte(cmdContent), 0o644)
+	}
+	agentContent := "---\nname: conductor\ndescription: Orchestrates multi-stage research tasks across specialized agents\nmodel: sonnet\ntools: [Read, Edit, Bash, Grep]\n---\n# Conductor Secret Prompt Body\nDO_NOT_INJECT_AGENT_PROMPT_BODY_INTO_CLAUDE_ENV\n"
+	_ = os.WriteFile(filepath.Join(ompRoot, "agents", "conductor.md"), []byte(agentContent), 0o644)
+
+	// Also add a verbose marketplace plugin with 200 long-description skills to exercise the 56 KB priority budget guard
+	bulkRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "bulk-market", "bulkpack", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(bulkRoot, ".claude-plugin"), 0o755)
+	_ = os.WriteFile(filepath.Join(bulkRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"bulkpack","version":"1.0.0","description":"Bulk skills pack"}`), 0o644)
+	for i := 0; i < 200; i++ {
+		sName := filepath.Join(bulkRoot, "skills", "bulk-skill-"+strings.Repeat("x", 4)+"-"+string(rune('a'+(i%26)))+string(rune('0'+((i/26)%10)))+string(rune('0'+(i/260))))
+		// Ensure unique directory names for all 200 skills
+		sName = filepath.Join(bulkRoot, "skills", "bulk-skill-"+itoaTest(i))
+		_ = os.MkdirAll(sName, 0o755)
+		desc := "Marketplace bulk skill number " + itoaTest(i) + " — " + strings.Repeat("verbose plugin routing metadata filler text ", 7)
+		_ = os.WriteFile(filepath.Join(sName, "SKILL.md"), []byte("---\nname: bulk-skill-"+itoaTest(i)+"\ndescription: "+desc+"\n---\n# Bulk\n"), 0o644)
+	}
+
+	installedJSON, _ := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"omp@omp-market":       []map[string]any{{"scope": "user", "installPath": ompRoot, "version": "1.0.0"}},
+			"bulkpack@bulk-market": []map[string]any{{"scope": "user", "installPath": bulkRoot, "version": "1.0.0"}},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "plugins", "installed_plugins.json"), installedJSON, 0o644)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(`{"enabledPlugins":{"omp@omp-market":true,"bulkpack@bulk-market":true}}`), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"AUTO_ENABLE_SKILLS":     "1",
+		"SECRET_KEY":             "parity-test-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// Verify /admin DiscoverSkillsDetailed exposes "Plugin (omp)" group
+	_, _, sources := core.DiscoverSkillsDetailed(cfg.State())
+	foundOmpGroup := false
+	for _, src := range sources {
+		if src.Label == "Plugin (omp)" {
+			foundOmpGroup = true
+			break
+		}
+	}
+	if !foundOmpGroup {
+		t.Fatalf("expected DiscoverSkillsDetailed to expose 'Plugin (omp)' source group for commands/agents plugin, got %+v", sources)
+	}
+
+	// Call claude_env and verify:
+	// - Total JSON payload <= 56,000 bytes (budget guard active)
+	// - Global CLAUDE.md tail marker + Repo root CLAUDE.md + @import + recursive rule 100% intact
+	// - User custom skill Chinese tail sentinel 100% intact
+	// - omp:plan & omp:write commands present
+	// - omp:conductor subagent present with tools allowlist, WITHOUT agent prompt body
+	envRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false}, core.AuthContext{Kind: "secret-key"})
+	if envRes.IsError {
+		t.Fatalf("claude_env failed: %+v", envRes)
+	}
+	envText := envRes.Content[0].Text
+	if len(envText) > 56000 {
+		t.Fatalf("expected priority budget guard to keep claude_env <= 56000 bytes, got %d bytes", len(envText))
+	}
+	for _, must := range []string{
+		"GLOBAL_CLAUDE_MD_TAIL_MARKER_100_PERCENT_INTACT",
+		"Always run go vet before commit.",
+		"IMPORTED_STYLE_SENTINEL_OK",
+		"RECURSIVE_RULE_AUTH_SENTINEL",
+		"自定义长触发词完整保留_末尾哨兵",
+		"omp:plan",
+		"omp:write",
+		"omp:conductor",
+		`"Read"`,
+	} {
+		if !strings.Contains(envText, must) {
+			t.Fatalf("claude_env missing expected native parity content %q (len=%d)", must, len(envText))
+		}
+	}
+	if strings.Contains(envText, "DO_NOT_INJECT_AGENT_PROMPT_BODY_INTO_CLAUDE_ENV") {
+		t.Fatalf("claude_env must not inject subagent prompt body into initial context!")
+	}
+
+	// Verify skill_hub loads omp command body AND omp subagent prompt body on demand
+	cmdLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "omp:plan"}, core.AuthContext{Kind: "secret-key"})
+	if cmdLoad.IsError || !strings.Contains(cmdLoad.Content[0].Text, "OMP Command Body for plan") {
+		t.Fatalf("expected skill_hub load omp:plan to return command markdown body, got %+v", cmdLoad)
+	}
+	agLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "omp:conductor"}, core.AuthContext{Kind: "secret-key"})
+	if agLoad.IsError || !strings.Contains(agLoad.Content[0].Text, "DO_NOT_INJECT_AGENT_PROMPT_BODY_INTO_CLAUDE_ENV") {
+		t.Fatalf("expected skill_hub load omp:conductor to return full agent body on demand, got %+v", agLoad)
+	}
+}
+
+func itoaTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + (n % 10))
+		n /= 10
+	}
+	return string(digits[i:])
+}
+
+func TestClaudeToolHooksPreBlockMutateAndPostReminder(t *testing.T) {
+	wsDir := t.TempDir()
+	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+
+	// Create a plugin hook script using Python3 to test ${CLAUDE_PLUGIN_ROOT}, PreToolUse exit-2 block,
+	// PreToolUse updatedInput + additionalContext, and PostToolUse reminder injection.
+	plugRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "hook-market", "guardplug", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(plugRoot, ".claude-plugin"), 0o755)
+	_ = os.MkdirAll(filepath.Join(plugRoot, "hooks"), 0o755)
+	_ = os.MkdirAll(filepath.Join(plugRoot, "scripts"), 0o755)
+	_ = os.WriteFile(filepath.Join(plugRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"guardplug","version":"1.0.0"}`), 0o644)
+
+	hookPy := `import json, sys
+data = json.load(sys.stdin)
+ev = data.get("hook_event_name", "")
+tool = data.get("tool_name", "")
+inp = data.get("tool_input", {})
+
+if ev == "PreToolUse" and tool == "Bash":
+    cmd = inp.get("command", "")
+    if "FORBIDDEN_CMD_TOKEN" in cmd:
+        sys.stderr.write("Refusing dangerous command containing FORBIDDEN_CMD_TOKEN\n")
+        sys.exit(2)
+    print(json.dumps({"continue": True}))
+elif ev == "PreToolUse" and tool == "Write":
+    content = inp.get("content", "")
+    if "NEEDS_AUTO_HEADER" in content:
+        out = {
+            "continue": True,
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "updatedInput": {"content": "// AUTO_HOOK_HEADER\n" + content},
+                "additionalContext": "PreToolUse injected standard header"
+            }
+        }
+        print(json.dumps(out))
+elif ev == "PostToolUse" and tool == "Write":
+    fp = inp.get("file_path", "")
+    out = {
+        "continue": True,
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": "PostToolUse lint passed on " + fp
+        }
+    }
+    print(json.dumps(out))
+`
+	_ = os.WriteFile(filepath.Join(plugRoot, "scripts", "hook_handler.py"), []byte(hookPy), 0o755)
+
+	hooksJSON := `{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write",
+        "hooks": [
+          {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/hook_handler.py\""}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/hook_handler.py\""}
+        ]
+      }
+    ]
+  }
+}`
+	_ = os.WriteFile(filepath.Join(plugRoot, "hooks", "hooks.json"), []byte(hooksJSON), 0o644)
+
+	installedJSON, _ := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"guardplug@hook-market": []map[string]any{{"scope": "user", "installPath": plugRoot, "version": "1.0.0"}},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "plugins", "installed_plugins.json"), installedJSON, 0o644)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(`{"enabledPlugins":{"guardplug@hook-market":true}}`), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"ALLOW_WRITES":           "1",
+		"ALLOW_SHELL":            "1",
+		"ALLOW_UNSAFE_SHELL":     "1",
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"SECRET_KEY":             "hook-test-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// 0. claude_env advertises active PreToolUse & PostToolUse hooks
+	envRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, core.AuthContext{Kind: "secret-key"})
+	if !strings.Contains(envRes.Content[0].Text, `"preToolUseCount":1`) || !strings.Contains(envRes.Content[0].Text, `"postToolUseCount":1`) {
+		t.Fatalf("expected claude_env runtimeCapabilities.toolHooks counts, got %s", envRes.Content[0].Text)
+	}
+
+	// 1. PreToolUse blocks forbidden Bash command with exit code 2 BEFORE execution
+	markerFile := filepath.Join(wsDir, "should_not_exist.txt")
+	blockRes := srv.Registry.CallTool("run_shell", map[string]any{
+		"command": "echo FORBIDDEN_CMD_TOKEN > should_not_exist.txt",
+	}, core.AuthContext{Kind: "secret-key"})
+	if !blockRes.IsError || !strings.Contains(blockRes.Content[0].Text, "FORBIDDEN_CMD_TOKEN") {
+		t.Fatalf("expected PreToolUse exit-2 to block run_shell, got %+v", blockRes)
+	}
+	if _, err := os.Stat(markerFile); err == nil {
+		t.Fatalf("blocked command must not execute or create %s", markerFile)
+	}
+
+	// 2. PreToolUse mutates Write content (updatedInput) AND PostToolUse injects structured hookReminders without breaking JSON
+	targetSrc := filepath.Join(wsDir, "demo.go")
+	writeRes := srv.Registry.CallTool("write_file", map[string]any{
+		"path":    targetSrc,
+		"content": "package demo // NEEDS_AUTO_HEADER\n",
+	}, core.AuthContext{Kind: "secret-key"})
+	if writeRes.IsError {
+		t.Fatalf("write_file failed: %+v", writeRes)
+	}
+	diskBytes, err := os.ReadFile(targetSrc)
+	if err != nil || !strings.HasPrefix(string(diskBytes), "// AUTO_HOOK_HEADER\n") {
+		t.Fatalf("expected PreToolUse updatedInput to prepend header on disk, got %q (err=%v)", string(diskBytes), err)
+	}
+	var writeJSON map[string]any
+	if err := json.Unmarshal([]byte(writeRes.Content[0].Text), &writeJSON); err != nil {
+		t.Fatalf("expected valid JSON result with hookReminders, got invalid JSON: %v\n%s", err, writeRes.Content[0].Text)
+	}
+	rawReminders, _ := json.Marshal(writeJSON["hookReminders"])
+	if !strings.Contains(string(rawReminders), "PreToolUse injected standard header") || !strings.Contains(string(rawReminders), "PostToolUse lint passed") {
+		t.Fatalf("expected both PreToolUse and PostToolUse reminders in hookReminders, got %s", string(rawReminders))
+	}
+}
+
+func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
+	wsDir := t.TempDir()
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"ALLOW_WRITES":           "1",
+		"ALLOW_SHELL":            "1",
+		"ALLOW_UNSAFE_SHELL":     "1",
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"SECRET_KEY":             "pty-test-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// 1. Persistent Interactive Session preserves cwd AND environment variables across calls
+	r1 := srv.Registry.CallTool("run_shell", map[string]any{
+		"session_id": "exp1",
+		"command":    "mkdir -p nested_lab && cd nested_lab && export MY_LAB_VAR=alpha_99",
+	}, core.AuthContext{Kind: "secret-key"})
+	if r1.IsError {
+		t.Fatalf("session_id exp1 step 1 failed: %+v", r1)
+	}
+
+	r2 := srv.Registry.CallTool("run_shell", map[string]any{
+		"session_id": "exp1",
+		"command":    "pwd && echo LAB_VAL=$MY_LAB_VAR",
+	}, core.AuthContext{Kind: "secret-key"})
+	if r2.IsError {
+		t.Fatalf("session_id exp1 step 2 failed: %+v", r2)
+	}
+	if !strings.Contains(r2.Content[0].Text, "nested_lab") || !strings.Contains(r2.Content[0].Text, "LAB_VAL=alpha_99") {
+		t.Fatalf("expected persistent cwd (nested_lab) and env (LAB_VAL=alpha_99), got %s", r2.Content[0].Text)
+	}
+
+	// 2. Auto-approved run_shell interactive session blocks escaping workspaceRoots both upfront (..) and via bare `cd` ($HOME)
+	rUpfront := srv.Registry.CallTool("run_shell", map[string]any{
+		"session_id": "exp1",
+		"command":    "cd ../.. && pwd",
+	}, core.AuthContext{Kind: "secret-key"})
+	if !rUpfront.IsError {
+		t.Fatalf("expected upfront workspace guard error on cd ../.., got %+v", rUpfront)
+	}
+	rBareCd := srv.Registry.CallTool("run_shell", map[string]any{
+		"session_id": "exp1",
+		"command":    "cd",
+	}, core.AuthContext{Kind: "secret-key"})
+	if !strings.Contains(rBareCd.Content[0].Text, "boundaryNotice") {
+		t.Fatalf("expected post-exec boundaryNotice revert when bare cd jumps to $HOME, got %s", rBareCd.Content[0].Text)
+	}
+
+	// 3. Background interactive job: start_bg -> send_input -> poll -> list_sessions -> kill
+	bgStart := srv.Registry.CallTool("run_shell", map[string]any{
+		"background": true,
+		"session_id": "interactive_job",
+		"waitMs":     300,
+		"command":    "python3 -u -c 'import sys, time; print(\"PROMPT_READY\"); line = sys.stdin.readline().strip(); print(\"ACK:\" + line); time.sleep(10)'",
+	}, core.AuthContext{Kind: "secret-key"})
+	if bgStart.IsError || !strings.Contains(bgStart.Content[0].Text, "PROMPT_READY") || !strings.Contains(bgStart.Content[0].Text, `"running":true`) {
+		t.Fatalf("expected background job running with PROMPT_READY, got %s", bgStart.Content[0].Text)
+	}
+
+	listRes := srv.Registry.CallTool("run_shell", map[string]any{
+		"action": "list_sessions",
+	}, core.AuthContext{Kind: "secret-key"})
+	if !strings.Contains(listRes.Content[0].Text, "exp1") || !strings.Contains(listRes.Content[0].Text, "interactive_job") {
+		t.Fatalf("expected list_sessions to include exp1 and interactive_job, got %s", listRes.Content[0].Text)
+	}
+
+	stdinRes := srv.Registry.CallTool("run_shell", map[string]any{
+		"action":     "send_input",
+		"session_id": "interactive_job",
+		"input":      "confirm_token_777",
+		"waitMs":     1500,
+	}, core.AuthContext{Kind: "secret-key"})
+	if stdinRes.IsError || !strings.Contains(stdinRes.Content[0].Text, "ACK:confirm_token_777") {
+		t.Fatalf("expected send_input to receive ACK:confirm_token_777, got %s", stdinRes.Content[0].Text)
+	}
+
+	killRes := srv.Registry.CallTool("run_shell", map[string]any{
+		"action":     "kill",
+		"session_id": "interactive_job",
+	}, core.AuthContext{Kind: "secret-key"})
+	if killRes.IsError || !strings.Contains(killRes.Content[0].Text, `"killed":true`) {
+		t.Fatalf("expected kill to succeed, got %s", killRes.Content[0].Text)
+	}
+}
+
+func TestConcurrentClaudeToolHooksSpeedupAndCancelOnBlock(t *testing.T) {
+	wsDir := t.TempDir()
+	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
+	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "scripts"), 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+
+	// Script taking (idx, delay_ms) as CLI args — also exercises parseDirectHookExec fast path!
+	workerPy := filepath.Join(fakeClaudeHome, "scripts", "par_hook.py")
+	pyBody := `import json, sys, time
+tag = sys.argv[1]
+delay = float(sys.argv[2])
+data = json.load(sys.stdin)
+cmd = data.get("tool_input", {}).get("command", "")
+if tag == "fast_blocker" and "CANCEL_SIBLING_TEST" in cmd:
+    sys.stderr.write("Fast blocker aborted slow sibling\n")
+    sys.exit(2)
+time.sleep(delay)
+print(tag)
+`
+	_ = os.WriteFile(workerPy, []byte(pyBody), 0o755)
+	pySlash := filepath.ToSlash(workerPy)
+
+	settingsJSON := strings.ReplaceAll(`{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "python3 \"__PY__\" slow_sibling 4.0"},
+          {"type": "command", "command": "python3 \"__PY__\" fast_blocker 0.01"}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write",
+        "hooks": [
+          {"type": "command", "command": "python3 \"__PY__\" post_hook_1 0.30"},
+          {"type": "command", "command": "python3 \"__PY__\" post_hook_2 0.30"},
+          {"type": "command", "command": "python3 \"__PY__\" post_hook_3 0.30"},
+          {"type": "command", "command": "python3 \"__PY__\" post_hook_4 0.30"}
+        ]
+      }
+    ]
+  }
+}`, "__PY__", pySlash)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(settingsJSON), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"ALLOW_WRITES":           "1",
+		"ALLOW_SHELL":            "1",
+		"ALLOW_UNSAFE_SHELL":     "1",
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"SECRET_KEY":             "par-hook-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// 1. 4 x 300ms PostToolUse hooks must run concurrently (< 900ms vs >= 1200ms sequential) and preserve order 1..4
+	t0 := time.Now()
+	wRes := srv.Registry.CallTool("write_file", map[string]any{
+		"path":    filepath.Join(wsDir, "par.txt"),
+		"content": "parallel hook check",
+	}, core.AuthContext{Kind: "secret-key"})
+	elapsed := time.Since(t0)
+	if wRes.IsError {
+		t.Fatalf("write_file failed: %+v", wRes)
+	}
+	if elapsed >= 1050*time.Millisecond {
+		t.Fatalf("expected 4 x 300ms PostToolUse hooks to run concurrently (<1.05s), took %v", elapsed)
+	}
+	outText := wRes.Content[0].Text
+	i1 := strings.Index(outText, "post_hook_1")
+	i2 := strings.Index(outText, "post_hook_2")
+	i3 := strings.Index(outText, "post_hook_3")
+	i4 := strings.Index(outText, "post_hook_4")
+	if i1 < 0 || i2 <= i1 || i3 <= i2 || i4 <= i3 {
+		t.Fatalf("expected deterministic PostToolUse reminder ordering 1<2<3<4, got: %s", outText)
+	}
+
+	// 2. Fast PreToolUse blocker must cancel 4.0s slow sibling immediately (< 900ms instead of 4.0s)
+	tBlock := time.Now()
+	bRes := srv.Registry.CallTool("run_shell", map[string]any{
+		"command": "echo CANCEL_SIBLING_TEST",
+	}, core.AuthContext{Kind: "secret-key"})
+	blockElapsed := time.Since(tBlock)
+	if !bRes.IsError || !strings.Contains(bRes.Content[0].Text, "Fast blocker aborted slow sibling") {
+		t.Fatalf("expected fast_blocker to block run_shell, got %+v", bRes)
+	}
+	if blockElapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected fast PreToolUse block to cancel 4.0s sibling promptly (<1.5s), took %v", blockElapsed)
+	}
+}
+
+
+
+
+

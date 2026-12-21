@@ -2680,7 +2680,7 @@ function renderSettings() {
   const aoSw = document.getElementById('autoOpenSwitch');
   if (aoSw) aoSw.setAttribute('aria-checked', d.autoOpenBrowser !== false ? 'true' : 'false');
   const hwRow = document.getElementById('hideWindowRow');
-  if (hwRow) hwRow.style.display = d.platform === 'win32' ? '' : 'none';
+  if (hwRow) hwRow.style.display = 'none';
   const hwSw = document.getElementById('hideWindowSwitch');
   if (hwSw) hwSw.setAttribute('aria-checked', d.hideWindow ? 'true' : 'false');
   const htwRow = document.getElementById('hideTaskWindowsRow');
@@ -2693,7 +2693,7 @@ function renderSettings() {
   const logsDbgSw = document.getElementById('logsDebugModeSwitch');
   if (logsDbgSw) logsDbgSw.setAttribute('aria-checked', dbgVal);
   const topWinBtn = document.getElementById('topToggleWindowBtn');
-  if (topWinBtn) topWinBtn.style.display = d.platform === 'win32' ? '' : 'none';
+  if (topWinBtn) topWinBtn.style.display = 'none';
   const topWinTxt = document.getElementById('topToggleWindowText');
   if (topWinTxt) topWinTxt.textContent = d.hideWindow ? t('显示窗口') : t('隐藏窗口');
   const skDisp = document.getElementById('secretKeyDisplay');
@@ -2892,7 +2892,7 @@ function renderSkills() {
           (isOn ? '<span class="tag ok">' + esc(t('已启用')) + '</span>' : '<span class="tag">' + esc(t('已禁用')) + '</span>') +
           (isPin ? '<span class="tag ok">' + esc(t('已置顶')) + '</span>' : '') +
         '</div>' +
-        '<div class="row-desc" title="' + esc(s.path || '') + '">' + esc(s.description || s.path || '') + '</div>' +
+        '<div class="row-desc" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden" title="' + esc(s.description || s.path || '') + '">' + esc(s.description || s.path || '') + '</div>' +
       '</div>' +
       '<div class="btn-group" style="flex:none">' +
         '<button type="button" class="btn sm" onclick="openSkillPreview(' + idx + ')">' + esc(t('预览')) + '</button>' +

@@ -88,40 +88,62 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 	}
 
 	type scanItem struct {
-		id    string
-		label string
-		dir   string
+		id              string
+		label           string
+		dir             string
+		flatMd          bool
+		namespacePrefix string
 	}
 	var scanDirs []scanItem
 	seenDirs := make(map[string]struct{})
-	addScanDir := func(id, label, dir string) {
+	addScanDirFull := func(id, label, dir string, flatMd bool, nsPrefix string) {
 		if dir == "" {
 			return
 		}
 		clean := filepath.Clean(dir)
-		key := strings.ToLower(clean)
+		key := strings.ToLower(clean) + "|" + fmt.Sprint(flatMd)
 		if _, dup := seenDirs[key]; dup {
 			return
 		}
 		seenDirs[key] = struct{}{}
-		scanDirs = append(scanDirs, scanItem{id: id, label: label, dir: clean})
+		scanDirs = append(scanDirs, scanItem{id: id, label: label, dir: clean, flatMd: flatMd, namespacePrefix: nsPrefix})
+	}
+	addScanDir := func(id, label, dir string) {
+		addScanDirFull(id, label, dir, false, "")
 	}
 
 	if s.PrimarySkillDir != "" {
 		primaryDir = s.PrimarySkillDir
 		addScanDir("primary", "Primary", s.PrimarySkillDir)
 	}
-	// Workspace-scoped Claude Code & Agent skills take priority when inside a project directory
+	// Workspace-scoped Claude Code & Agent skills/commands/agents take priority when inside a project directory
 	for _, r := range s.AllowedRoots {
 		clean := filepath.Clean(strings.TrimSpace(r))
 		if clean == "" || filepath.Dir(clean) == clean {
 			continue
 		}
 		addScanDir("workspace-claude", "Workspace (.claude/skills)", filepath.Join(clean, ".claude", "skills"))
+		addScanDirFull("workspace-claude-cmds", "Workspace (.claude/commands)", filepath.Join(clean, ".claude", "commands"), true, "")
+		addScanDirFull("workspace-claude-agents", "Workspace (.claude/agents)", filepath.Join(clean, ".claude", "agents"), true, "agent:")
 		addScanDir("workspace-agents", "Workspace (.agents/skills)", filepath.Join(clean, ".agents", "skills"))
 	}
 	for _, p := range ScanClaudePlugins(s.AllowedRoots) {
-		addScanDir("plugin-"+p.Name, "Plugin ("+p.Name+")", filepath.Join(p.Dir, "skills"))
+		pid := "plugin-" + p.Name
+		plabel := "Plugin (" + p.Name + ")"
+		addScanDir(pid, plabel, filepath.Join(p.Dir, "skills"))
+		addScanDirFull(pid, plabel, filepath.Join(p.Dir, "commands"), true, p.Name+":")
+		addScanDirFull(pid, plabel, filepath.Join(p.Dir, "agents"), true, p.Name+":agent:")
+	}
+	if cHome := ResolveClaudeHome(); cHome != "" {
+		cSkills := filepath.Join(cHome, "skills")
+		if primaryDir == "" {
+			if st, err := os.Stat(cSkills); err == nil && st.IsDir() {
+				primaryDir = cSkills
+			}
+		}
+		addScanDir("claude", "Claude Code", cSkills)
+		addScanDirFull("claude-commands", "Claude Commands", filepath.Join(cHome, "commands"), true, "")
+		addScanDirFull("claude-agents", "Claude Agents", filepath.Join(cHome, "agents"), true, "agent:")
 	}
 	for _, entry := range ToolCatalog {
 		dir := ResolveCatalogSkillDir(entry, home)
@@ -141,19 +163,24 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 	}
 
 	seen := make(map[string]struct{})
-	trySkillDir := func(srcID, skillDir string) bool {
-		skillFile := filepath.Join(skillDir, "SKILL.md")
-		b, err := os.ReadFile(skillFile)
-		if err != nil {
-			return false
+	sourceCounts := make(map[string]int)
+	var sourceOrder []SkillCandidateDir
+
+	recordSourceHit := func(item scanItem) {
+		if sourceCounts[item.id] == 0 {
+			sourceOrder = append(sourceOrder, SkillCandidateDir{
+				ID:    item.id,
+				Label: item.label,
+				Dir:   item.dir,
+			})
 		}
-		name, desc := parseSkillFrontmatter(string(b))
-		if name == "" {
-			name = filepath.Base(skillDir)
-		}
+		sourceCounts[item.id]++
+	}
+
+	addDiscovered := func(srcID, name, desc, skillFile, skillDir string) bool {
 		key := strings.ToLower(name)
 		if _, dup := seen[key]; dup {
-			return true
+			return false
 		}
 		seen[key] = struct{}{}
 		_, isExplicitEnabled := enabledSet[key]
@@ -172,12 +199,48 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 		return true
 	}
 
+	trySkillDir := func(srcID, skillDir string) bool {
+		skillFile := filepath.Join(skillDir, "SKILL.md")
+		b, err := os.ReadFile(skillFile)
+		if err != nil {
+			return false
+		}
+		name, desc := parseSkillFrontmatter(string(b))
+		if name == "" {
+			name = filepath.Base(skillDir)
+		}
+		return addDiscovered(srcID, name, desc, skillFile, skillDir)
+	}
+
 	for _, item := range scanDirs {
 		entries, err := os.ReadDir(item.dir)
 		if err != nil {
 			continue
 		}
-		foundInDir := 0
+		if item.flatMd {
+			for _, e := range entries {
+				if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+					continue
+				}
+				mdPath := filepath.Join(item.dir, e.Name())
+				b, err := os.ReadFile(mdPath)
+				if err != nil {
+					continue
+				}
+				baseName := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+				fmName, fmDesc := parseSkillFrontmatter(string(b))
+				if fmName == "" {
+					fmName = baseName
+				}
+				if item.namespacePrefix != "" && !strings.Contains(fmName, ":") {
+					fmName = item.namespacePrefix + fmName
+				}
+				if addDiscovered(item.id, fmName, fmDesc, mdPath, item.dir) {
+					recordSourceHit(item)
+				}
+			}
+			continue
+		}
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".") {
 				continue
@@ -189,7 +252,7 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 				continue
 			}
 			if trySkillDir(item.id, child) {
-				foundInDir++
+				recordSourceHit(item)
 				continue
 			}
 			// Also check one nested level (e.g., skills/<group>/<skill>/SKILL.md)
@@ -207,18 +270,14 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 					continue
 				}
 				if trySkillDir(item.id, subChild) {
-					foundInDir++
+					recordSourceHit(item)
 				}
 			}
 		}
-		if foundInDir > 0 {
-			sources = append(sources, SkillCandidateDir{
-				ID:    item.id,
-				Label: item.label,
-				Dir:   item.dir,
-				Count: foundInDir,
-			})
-		}
+	}
+	for _, sc := range sourceOrder {
+		sc.Count = sourceCounts[sc.ID]
+		sources = append(sources, sc)
 	}
 	sort.Slice(skills, func(i, j int) bool {
 		if skills[i].Pinned != skills[j].Pinned {
@@ -301,8 +360,9 @@ func BuildCloudBootstrapHint(s ConfigState, editions ...string) map[string]any {
 	}
 	businessEnterpriseGuide := map[string]any{
 		"connectorPersistence": "In Gemini Enterprise / corporate agent workspaces, custom MCP connectors enabled in Connectors remain persistently mounted across turns, context compactions, and scheduled routines—no one-off @mention remount workaround is needed.",
+		"recommendedConnectorDescription": "本地宿主环境与 Claude Code 生态动态总入口（含本机文件/终端，以及动态同步的所有私有 Skills、Plugins 与嵌套子 MCP）。除纯常识闲聊外，处理任何开发、文件、检索、自动化或专业领域任务时，必须优先打开本连接器并先调用 claude_env 读取实时生效的 name + description 目录索引，再按需加载 SKILL.md 或调用对应子工具。",
 		"skillSetup": fmt.Sprintf(
-			"If the user wants a reusable skill in Gemini Business / Enterprise, use the platform's native skill-creation workflow to create and package a 'localmcp-bootstrap' skill routing local codebase, terminal, and Claude Code ecosystem requests (%s on %s, roots: %s) directly to this MCP connector instead of the cloud sandbox.",
+			"If the user wants a reusable skill in Gemini Business / Enterprise, use the platform's native skill-creation workflow to create and package a 'localmcp-bootstrap' skill routing local codebase, terminal, and Claude Code ecosystem requests (%s on %s, roots: %s) directly to this MCP connector (calling claude_env first for the live name + description index) instead of the cloud sandbox.",
 			s.ServerName, s.DeviceName, strings.Join(s.AllowedRoots, ", "),
 		),
 		"scheduledAndGmailTriggers": "For automated/remote execution: (1) On Gemini Enterprise, create a recurring scheduled routine (after confirming the exact cadence and timezone with the user) that checks Gmail for specific user-authored trigger emails/labels and executes matching tasks inside AllowedRoots via workspace tools (leaving out-of-workspace external_* actions gated by user approval). (2) On Google Workspace Business, Google Workspace Studio (studio.workspace.google.com) also supports native event-driven 'When I get an email' starters with custom Gmail labels.",

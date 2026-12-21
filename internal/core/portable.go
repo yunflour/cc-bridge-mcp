@@ -76,9 +76,12 @@ func FirstRunPortableDefaults(appDir string, readOnly, localOnly bool) map[strin
 	m := map[string]string{
 		"LOCALMCP_RUNTIME_DIR":   appDir,
 		"LOCAL_CONTROL_ROOTS":    appDir,
+		"LOCALMCP_UPDATE_REPO":   DefaultUpdateRepo,
 		"GEMINI_NATIVE_APPROVAL": "1",
 		"AUTO_SYNC_CLAUDE_MCP":   "1",
 		"AUTO_ENABLE_SKILLS":     "1",
+		"ENABLE_CLAUDE_HOOKS":    "1",
+		"HIDE_WINDOW":            "1",
 		"HIDE_TASK_WINDOWS":      "1",
 	}
 	if readOnly {

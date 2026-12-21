@@ -484,6 +484,9 @@ func main() {
 		overrides["ALLOW_AGENTS"] = "1"
 	}
 
+	if *debugFlag {
+		overrides["LOCAL_MCP_DEBUG"] = "1"
+	}
 	if os.Getenv("LOCALMCP_RUNTIME_DIR") == "" {
 		overrides["LOCALMCP_RUNTIME_DIR"] = workDir
 	}
@@ -609,7 +612,7 @@ func main() {
 			printBanner()
 		}
 	})
-	if *hideWindowFlag || st.HideWindow {
+	if *hideWindowFlag || st.HideWindow || (runtime.GOOS == "windows" && !*debugFlag) {
 		core.SetConsoleWindowVisible(false)
 	}
 
@@ -685,8 +688,8 @@ func main() {
 				cancel()
 			}
 		}()
-		tray.Run(ctx, tray.Config{
-			Tooltip:        fmt.Sprintf("LocalMCP Go (%s)", st.DeviceID),
+		trayCfg := tray.Config{
+			Tooltip:        fmt.Sprintf("Claude Bridge MCP (%s)", st.DeviceID),
 			AdminURL:       func() string { return localBase + "/admin?secret-key=" + cfg.State().SecretKey },
 			HasActiveAdmin: srv.UIRouter.HasActiveAdminClients,
 			ConnectorMcpURL: func() string {
@@ -700,18 +703,6 @@ func main() {
 				}
 				return fmt.Sprintf("%s://%s:%d%s?secret-key=%s", scheme, cs.Host, cs.Port, cs.McpPath, cs.SecretKey)
 			},
-			IsWindowVisible: core.IsConsoleWindowVisible,
-			OnToggleWindow: func() {
-				nextHidden := core.IsConsoleWindowVisible()
-				visible, allocated := core.SetConsoleWindowVisible(!nextHidden)
-				if visible && allocated {
-					printBanner()
-				}
-				cfg.UpdateState(func(s *core.ConfigState) {
-					s.HideWindow = nextHidden
-				})
-				_ = cfg.PersistToEnv()
-			},
 			IsHideTaskWindows: func() bool { return cfg.State().HideTaskWindows },
 			OnToggleTaskWindows: func() {
 				cfg.UpdateState(func(s *core.ConfigState) {
@@ -722,7 +713,22 @@ func main() {
 			OnQuit:            cancel,
 			OnBeforeTerminate: cleanupResources,
 			ShowDockIcon:      detectShowDockIcon(*hideWindowFlag),
-		})
+		}
+		if runtime.GOOS != "windows" {
+			trayCfg.IsWindowVisible = core.IsConsoleWindowVisible
+			trayCfg.OnToggleWindow = func() {
+				nextHidden := core.IsConsoleWindowVisible()
+				visible, allocated := core.SetConsoleWindowVisible(!nextHidden)
+				if visible && allocated {
+					printBanner()
+				}
+				cfg.UpdateState(func(s *core.ConfigState) {
+					s.HideWindow = nextHidden
+				})
+				_ = cfg.PersistToEnv()
+			}
+		}
+		tray.Run(ctx, trayCfg)
 	} else {
 		if err := srv.StartWithReady(ctx, onServerReady); err != nil {
 			fmt.Fprintln(os.Stderr, "[local-mcp-go] Server error:", err)
@@ -748,9 +754,9 @@ func main() {
 				childArgs = append(childArgs, "--foreground")
 			}
 			if *debugFlag {
-		overrides["LOCAL_MCP_DEBUG"] = "1"
-	}
-	if *hideWindowFlag {
+				childArgs = append(childArgs, "--debug")
+			}
+			if *hideWindowFlag || (runtime.GOOS == "windows" && !*debugFlag) {
 				childArgs = append(childArgs, "--hide-window")
 			}
 			if prof != "" {
@@ -759,7 +765,7 @@ func main() {
 			if *langFlag != "" {
 				childArgs = append(childArgs, "--lang", *langFlag)
 			}
-			hideOnRestart := cfg.State().HideWindow || *hideWindowFlag
+			hideOnRestart := (runtime.GOOS == "windows" && !*debugFlag) || cfg.State().HideWindow || *hideWindowFlag
 			pid, err := core.StartRestartProcess(exe, childArgs, workDir, origEnv, hideOnRestart)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "[local-mcp-go] Restart failed:", err)

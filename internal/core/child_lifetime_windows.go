@@ -55,3 +55,9 @@ func bindChildLifetime(cmd *exec.Cmd) (release func(), err error) {
 	var once sync.Once
 	return func() { once.Do(func() { _ = windows.CloseHandle(job) }) }, nil
 }
+
+// BindChildLifetime attaches cmd's process to a kill-on-close Windows Job Object so killing or closing releases its entire process tree.
+func BindChildLifetime(cmd *exec.Cmd) (release func(), err error) {
+	return bindChildLifetime(cmd)
+}
+

@@ -21,8 +21,7 @@ import (
 )
 
 const (
-	DefaultUpdateRepo    = "x500x/local-mcp-go"
-	UpstreamFallbackRepo = "ssesweb/local-mcp"
+	DefaultUpdateRepo = "yunflour/cc-bridge-mcp"
 )
 
 // SelfUpdateStatus describes both release check info and live self-update download/apply progress.
@@ -138,11 +137,16 @@ func setUpdaterState(fn func(*SelfUpdateStatus)) SelfUpdateStatus {
 	return snap
 }
 
-func updateRepo() string {
+// UpdateRepo returns the target GitHub repository ("owner/repo") used for update checks and metadata.
+func UpdateRepo() string {
 	if v := strings.TrimSpace(os.Getenv("LOCALMCP_UPDATE_REPO")); v != "" {
 		return v
 	}
 	return DefaultUpdateRepo
+}
+
+func updateRepo() string {
+	return UpdateRepo()
 }
 
 func updateAPIBase() string {
@@ -207,11 +211,17 @@ func expectedAssetNames() []string {
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	candidates := []string{
+	candidates := make([]string, 0, 7)
+	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+		candidates = append(candidates, "claude-bridge-mcp.exe")
+	}
+	candidates = append(candidates,
+		fmt.Sprintf("claude-bridge-mcp-%s-%s%s", runtime.GOOS, runtime.GOARCH, ext),
+		fmt.Sprintf("claude-bridge-mcp_%s_%s%s", runtime.GOOS, runtime.GOARCH, ext),
 		fmt.Sprintf("localmcp-%s-%s%s", runtime.GOOS, runtime.GOARCH, ext),
 		fmt.Sprintf("localmcp_%s_%s%s", runtime.GOOS, runtime.GOARCH, ext),
 		fmt.Sprintf("local-mcp-go-%s-%s%s", runtime.GOOS, runtime.GOARCH, ext),
-	}
+	)
 	if runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
 		candidates = append(candidates, "localmcp.exe")
 	}
@@ -227,7 +237,7 @@ func fetchGithubLatestRelease(ctx context.Context, apiBase, repo string) (*githu
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "local-mcp-go/"+Version)
+	req.Header.Set("User-Agent", "cc-bridge-mcp/"+Version)
 	resp, err := newDownloadHTTPClient(6*time.Second, 8*time.Second).Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -279,7 +289,7 @@ func fetchGithubLatestReleaseViaRedirect(ctx context.Context, repo string) (*git
 			lastErr = err
 			continue
 		}
-		req.Header.Set("User-Agent", "local-mcp-go/"+Version)
+		req.Header.Set("User-Agent", "cc-bridge-mcp/"+Version)
 		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
@@ -328,9 +338,10 @@ func fetchGithubLatestReleaseViaRedirect(ctx context.Context, repo string) (*git
 	return nil, lastErr
 }
 
-// CheckSelfUpdate queries GitHub Releases for the configured repo (default x500x/local-mcp-go),
-// falling back to redirect-based discovery (with mirror fallback) when api.github.com is unreachable
-// or rate-limited, and to ssesweb/local-mcp if the Go repo has no published release yet.
+// CheckSelfUpdate queries GitHub Releases strictly for the user's configured repository
+// (default yunflour/cc-bridge-mcp), never falling back to upstream repositories.
+// If the target repository has no published GitHub Releases yet (HTTP 404), it reports
+// up-to-date (OK: true, HasUpdate: false) cleanly instead of failing.
 func CheckSelfUpdate(ctx context.Context) SelfUpdateStatus {
 	repo := updateRepo()
 	apiBase := updateAPIBase()
@@ -341,7 +352,7 @@ func CheckSelfUpdate(ctx context.Context) SelfUpdateStatus {
 		CurrentVersion: Version,
 		LatestVersion:  Version,
 		Repo:           repo,
-		ReleaseURL:     "https://github.com/" + repo + "/releases/latest",
+		ReleaseURL:     "https://github.com/" + repo + "/releases",
 		CheckedAt:      now,
 		State:          "idle",
 	}
@@ -353,15 +364,14 @@ func CheckSelfUpdate(ctx context.Context) SelfUpdateStatus {
 			err = nil
 		}
 	}
-	if err != nil && statusCode == http.StatusNotFound && repo != UpstreamFallbackRepo && os.Getenv("LOCALMCP_UPDATE_REPO") == "" {
-		// No GitHub Release published on x500x/local-mcp-go yet; fall back to upstream for version visibility.
-		if upRel, _, upErr := fetchGithubLatestRelease(ctx, apiBase, UpstreamFallbackRepo); upErr == nil {
-			rel = upRel
-			repo = UpstreamFallbackRepo
-			st.Repo = repo
-			st.ReleaseURL = upRel.HTMLURL
-			err = nil
-		}
+	if err != nil && statusCode == http.StatusNotFound {
+		// Repository exists or has no published Releases yet; treat current build as latest without upstream fallback.
+		setUpdaterState(func(cur *SelfUpdateStatus) {
+			if !updaterBusy {
+				*cur = st
+			}
+		})
+		return st
 	}
 	if err != nil {
 		st.OK = false

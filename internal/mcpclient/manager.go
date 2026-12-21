@@ -777,6 +777,175 @@ func (m *Manager) CallTool(prefixedName string, args map[string]any) (core.ToolR
 	return res, true
 }
 
+// CatalogTool exposes compact 1-line tool summary when mcpMode="summary" is requested.
+type CatalogTool struct {
+	Name         string `json:"name"`
+	PrefixedName string `json:"prefixedName"`
+	Description  string `json:"description,omitempty"`
+}
+
+// ServerCatalogEntry summarizes an upstream MCP server in Claude Code's Deferred Tools format
+// (server-level instructions + bare prefixed tool names by default, zero credential/env exposure).
+type ServerCatalogEntry struct {
+	Name             string        `json:"name"`
+	Prefix           string        `json:"prefix"`
+	Status           string        `json:"status"`
+	EnabledToolCount int           `json:"enabledToolCount"`
+	Instructions     string        `json:"instructions,omitempty"`
+	DeferredTools    []string      `json:"deferredTools,omitempty"`
+	Tools            []CatalogTool `json:"tools,omitempty"`
+}
+
+func firstLineSummary(desc string) string {
+	s := strings.TrimSpace(desc)
+	if s == "" {
+		return ""
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(l), "args:") || strings.HasPrefix(strings.ToLower(l), "arguments:") {
+			break
+		}
+		cut, _ := core.TruncateUTF8Bytes(l, 200)
+		return cut
+	}
+	cut, _ := core.TruncateUTF8Bytes(s, 200)
+	return cut
+}
+
+// Catalog returns Claude Code's default Deferred Tools catalog (bare prefixed tool names + server-level instructions).
+func (m *Manager) Catalog() []ServerCatalogEntry {
+	return m.CatalogMode("deferred")
+}
+
+// CatalogMode returns a secret-free catalog of connected upstream MCP servers:
+// - mode="deferred" (default, Claude Code parity): server-level instructions + bare prefixed tool names only.
+// - mode="summary": server-level instructions + 1-line summary per tool (without multi-line Args/Schema blocks).
+func (m *Manager) CatalogMode(mode string) []ServerCatalogEntry {
+	if m == nil {
+		return nil
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "deferred"
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	names := make([]string, 0, len(m.servers))
+	for n, ms := range m.servers {
+		if !ms.cfg.Enabled || ms.status != "connected" {
+			continue
+		}
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return strings.ToLower(names[i]) < strings.ToLower(names[j])
+	})
+
+	out := make([]ServerCatalogEntry, 0, len(names))
+	for _, name := range names {
+		ms := m.servers[name]
+		disabled := disabledSet(ms.cfg.DisabledTools)
+		inst := ""
+		if ms.client != nil {
+			inst, _ = core.TruncateUTF8Bytes(strings.TrimSpace(ms.client.Instructions()), 3000)
+		}
+		entry := ServerCatalogEntry{
+			Name:         ms.cfg.Name,
+			Prefix:       ms.cfg.Prefix,
+			Status:       ms.status,
+			Instructions: inst,
+		}
+		if mode == "summary" {
+			tools := make([]CatalogTool, 0, len(ms.tools))
+			for _, t := range ms.tools {
+				if _, off := disabled[t.Name]; off {
+					continue
+				}
+				tools = append(tools, CatalogTool{
+					Name:         t.Name,
+					PrefixedName: ms.cfg.Prefix + "__" + t.Name,
+					Description:  firstLineSummary(t.Description),
+				})
+			}
+			entry.EnabledToolCount = len(tools)
+			entry.Tools = tools
+		} else {
+			deferred := make([]string, 0, len(ms.tools))
+			for _, t := range ms.tools {
+				if _, off := disabled[t.Name]; off {
+					continue
+				}
+				deferred = append(deferred, ms.cfg.Prefix+"__"+t.Name)
+			}
+			entry.EnabledToolCount = len(deferred)
+			entry.DeferredTools = deferred
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// DescribeTool acts like Claude Code's ToolSearch: looks up an upstream MCP tool by exact prefixed/raw name
+// (returning full description + inputSchema) or by keyword substring (returning up to 8 matching tool schemas).
+func (m *Manager) DescribeTool(query string) (map[string]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var fuzzyMatches []map[string]any
+	qLower := strings.ToLower(q)
+
+	for _, ms := range m.servers {
+		if !ms.cfg.Enabled || ms.status != "connected" {
+			continue
+		}
+		disabled := disabledSet(ms.cfg.DisabledTools)
+		for _, t := range ms.tools {
+			if _, off := disabled[t.Name]; off {
+				continue
+			}
+			prefixed := ms.cfg.Prefix + "__" + t.Name
+			item := map[string]any{
+				"server":       ms.cfg.Name,
+				"prefix":       ms.cfg.Prefix,
+				"name":         t.Name,
+				"prefixedName": prefixed,
+				"description":  t.Description,
+				"inputSchema":  t.InputSchema,
+			}
+			if q == prefixed || strings.EqualFold(q, prefixed) || strings.EqualFold(q, t.Name) {
+				return item, true
+			}
+			if len(fuzzyMatches) < 8 && (strings.Contains(strings.ToLower(prefixed), qLower) || strings.Contains(strings.ToLower(t.Description), qLower)) {
+				fuzzyMatches = append(fuzzyMatches, item)
+			}
+		}
+	}
+	if len(fuzzyMatches) == 1 {
+		return fuzzyMatches[0], true
+	}
+	if len(fuzzyMatches) > 1 {
+		return map[string]any{
+			"query":   q,
+			"count":   len(fuzzyMatches),
+			"matches": fuzzyMatches,
+		}, true
+	}
+	return nil, false
+}
+
 // Snapshots returns sorted snapshots of all configured upstream MCP servers.
 func (m *Manager) Snapshots() []ServerSnapshot {
 	if m == nil {

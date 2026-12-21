@@ -81,8 +81,11 @@ func New(cfg *core.RuntimeConfig) *Server {
 	return s
 }
 
-// Close releases background upstream MCP child processes and resources.
+// Close releases background upstream MCP child processes, shell sessions, and resources.
 func (s *Server) Close() {
+	if s.Registry != nil {
+		s.Registry.Close()
+	}
 	if s.UIRouter != nil {
 		s.UIRouter.Close()
 	}

@@ -56,10 +56,11 @@ type Client struct {
 	stderr   bytes.Buffer
 
 	// http / sse fields
-	httpClient  *http.Client
-	sessionID   string
-	sseEndpoint string
-	sseCancel   context.CancelFunc
+	httpClient   *http.Client
+	sessionID    string
+	sseEndpoint  string
+	sseCancel    context.CancelFunc
+	instructions string
 }
 
 // isPackageRunnerCommand reports whether command launches a package manager runner (npx, uvx, bunx, pnpm, yarn)
@@ -123,17 +124,24 @@ func Connect(ctx context.Context, cfg ServerConfig, onToolsChanged func()) (*Cli
 		"protocolVersion": core.DefaultProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "local-mcp-go",
+			"name":    "cc-bridge-mcp",
 			"version": core.Version,
 		},
 	}
-	if _, err := c.callRPC(initCtx, "initialize", initParams); err != nil {
+	initRaw, err := c.callRPC(initCtx, "initialize", initParams)
+	if err != nil {
 		tail := c.StderrTail()
 		c.Close()
 		if tail != "" {
 			return nil, nil, fmt.Errorf("initialize failed: %w (stderr: %s)", err, tail)
 		}
 		return nil, nil, fmt.Errorf("initialize failed: %w", err)
+	}
+	var initResp struct {
+		Instructions string `json:"instructions"`
+	}
+	if len(initRaw) > 0 && json.Unmarshal(initRaw, &initResp) == nil {
+		c.instructions = strings.TrimSpace(initResp.Instructions)
 	}
 	_ = c.notify(initCtx, "notifications/initialized", map[string]any{})
 
@@ -143,6 +151,11 @@ func Connect(ctx context.Context, cfg ServerConfig, onToolsChanged func()) (*Cli
 		return nil, nil, fmt.Errorf("tools/list failed: %w", err)
 	}
 	return c, tools, nil
+}
+
+// Instructions returns the upstream server's # MCP Server Instructions string from initialize, if any.
+func (c *Client) Instructions() string {
+	return c.instructions
 }
 
 // ListTools fetches all tools from the upstream server (following nextCursor pagination).
