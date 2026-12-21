@@ -1,0 +1,13 @@
+/localmcp
+/localmcp.exe
+/dist/
+.env
+.env.*
+.mcp-artifacts/
+.mcp-audit/
+.mcp-logs/
+*.tmp
+*.bak
+*.old
+
+*.exe~

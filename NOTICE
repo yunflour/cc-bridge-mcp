@@ -1,0 +1,27 @@
+LocalMCP (本地智控)
+Copyright 2026 Tong Li (QuietPhoenix / @ssesweb)
+
+This software was originally designed and developed by Tong Li:
+- Repository: https://github.com/ssesweb/local-mcp
+- Homepage: https://www.quietphoenix.top
+
+In accordance with Section 4(d) of the Apache License, Version 2.0,
+any redistribution or Derivative Works must retain a readable copy of
+this NOTICE file.
+
+Author & Contact (enterprise adoption, collaboration, or engineering roles):
+- Email: tongfeng5861#foxmail.com (replace # with @)
+- GitHub: https://github.com/ssesweb
+
+------------------------------------------------------------------------
+Derivative Work Notice — cc-bridge-mcp (Claude Code Bridge for Gemini)
+Based on the Go implementation at https://github.com/x500x/local-mcp-go
+(Apache License 2.0).
+
+Modifications in cc-bridge-mcp include:
+- Portable executable-directory anchoring (zero C-drive pollution by default)
+- Dual-tier MCP tool annotations & WorkspaceGuard boundary checks for native
+  Google Gemini UI approvals without local Windows desktop popups
+- Zero-maintenance Claude Code ecosystem discovery (CLAUDE.md, .claude/rules,
+  plugins, skills/scripts, and ~/.claude.json per-project + .mcp.json auto-sync)
+- OAuth 2.1 + Quick Tunnel compatibility and Google Gemini connection guide UI
