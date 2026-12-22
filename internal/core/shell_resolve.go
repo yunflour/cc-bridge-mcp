@@ -134,7 +134,9 @@ func BuildShellCommand(choice ShellChoice, script string) (string, []string) {
 		return choice.Executable, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", preamble + script}
 	case "cmd":
 		return choice.Executable, []string{"/d", "/s", "/c", script}
-	case "gitbash", "bash", "zsh", "sh":
+	case "gitbash":
+		return choice.Executable, []string{"-c", script}
+	case "bash", "zsh", "sh":
 		return choice.Executable, []string{"-lc", script}
 	default:
 		return choice.Executable, []string{"-c", script}

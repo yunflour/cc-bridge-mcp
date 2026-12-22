@@ -22,7 +22,17 @@ jobs:
           go-version-file: go.mod
 
       - name: Run Go unit tests
-        run: go test -count=1 ./internal/...
+        shell: pwsh
+        run: |
+          go test -count=1 ./internal/... 2>&1 | Tee-Object -FilePath test_out.log
+          if ($LASTEXITCODE -ne 0) {
+            $failLines = Select-String -Path test_out.log -Pattern '--- FAIL:|\S+_test\.go:\d+:|FAIL\s+github\.com' | Select-Object -First 15
+            foreach ($m in $failLines) {
+              $clean = ($m.Line -replace '%','%25' -replace "`r",'' -replace "`n",'').Trim()
+              Write-Output "::error::$clean"
+            }
+            exit 1
+          }
 
       - name: Build windowless portable claude-bridge-mcp.exe
         shell: pwsh

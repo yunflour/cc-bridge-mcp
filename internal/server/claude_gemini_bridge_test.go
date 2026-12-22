@@ -1070,6 +1070,8 @@ func TestClaudeToolHooksPreBlockMutateAndPostReminder(t *testing.T) {
 
 func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 	wsDir := t.TempDir()
+	extHome := t.TempDir()
+	t.Setenv("HOME", filepath.ToSlash(extHome))
 	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
 		"LOCAL_CONTROL_ROOTS":    wsDir,
 		"ALLOW_WRITES":           "1",
