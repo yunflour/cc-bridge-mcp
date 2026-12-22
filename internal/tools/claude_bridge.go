@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/x500x/local-mcp-go/internal/core"
@@ -35,7 +37,7 @@ func buildClaudeBridgeTools(
 		// ==================== Workspace Auto-Allowed Claude Code Tools ====================
 		{
 			Name:        "claude_env",
-			Description: "Bootstrap local Claude Code context with 1:1 native parity (auto-allowed): returns full user & project CLAUDE.md / rules / MEMORY.md (priority-protected), full Skills & Commands name + description catalog, Subagents (name + description + tools allowlist), Deferred Sub-MCP tool names + server instructions, and active PreToolUse/PostToolUse hooks + stateful shell capabilities.",
+			Description: "[CALL FIRST in new sessions] Bootstrap local Claude Code context with 1:1 native parity (auto-allowed): returns top-priority user & project CLAUDE.md / rules / MEMORY.md, full Skills & Commands name + description catalog, Subagents, Deferred Sub-MCP tool names + server instructions, and active PreToolUse/PostToolUse hooks + stateful shell capabilities.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type": "object",
@@ -86,12 +88,14 @@ func buildClaudeBridgeTools(
 
 				skillsOut := append([]core.ClaudeSkillEntry(nil), snap.Skills...)
 				hooksSummary := core.SummarizeClaudeToolHooks(s)
+				_, userDirectivesText, userDirectivesHash := core.ExtractUserClaudeDirectives(s)
 				out := map[string]any{
 					"ok":                   true,
+					"primaryWorkspaceRoot": snap.PrimaryWorkspaceRoot,
 					"workspaceRoots":       snap.WorkspaceRoots,
 					"geminiNativeApproval": s.GeminiNativeApproval,
 					"runtimeCapabilities": map[string]any{
-						"toolHooks": hooksSummary,
+						"toolHooks":       hooksSummary,
 						"persistentShell": "run_shell & external_shell support stateful interactive sessions (pass session_id='main' to keep cwd/env/conda across calls) and non-blocking background tasks (pass background=true, then manage with action='poll'|'send_input'|'kill'|'list_sessions' + session_id; pass command=':' when outer connector schema requires command).",
 					},
 					"pluginsCount":       len(snap.Plugins),
@@ -101,11 +105,15 @@ func buildClaudeBridgeTools(
 					"agentsCount":        len(snap.Agents),
 					"agents":             snap.Agents,
 					"upstreamMcpServers": mcpCatalog,
-					"dynamicRoutingRule": "Claude Code native parity: (1) Skills & Commands carry full trigger descriptions—call skill_hub(action='load', skill_name=...) to read SKILL.md or command/agent body on demand. (2) Sub-MCP tools use Deferred Tools mode (bare tool names + server instructions)—inspect schema via connector describe or claude_env(describeTool=...), then call directly. (3) PreToolUse/PostToolUse hooks execute automatically; use session_id or background=true on run_shell/external_shell for stateful shells & long jobs.",
+					"dynamicRoutingRule": "Claude Code native parity: (1) Treat activeUserDirectives / promptDocuments (CLAUDE.md & rules) as top-priority environment constraints; any local edits to CLAUDE.md are pushed automatically on the next tool call. (2) Skills & Commands carry full trigger descriptions—call skill_hub(action='load', skill_name=...) to read SKILL.md, and pass sub_file='references/...' whenever SKILL.md points to reference sub-files. (3) Prefer batch_run(parallel=true) when reading multiple workspace files or running concurrent upstream Sub-MCP searches (e.g. exa + parallel). (4) PreToolUse/PostToolUse hooks execute automatically; use session_id or background=true on run_shell/external_shell for stateful shells & long jobs.",
 					"permissionPolicy":   "Operations strictly inside workspaceRoots execute automatically without confirmation. Any path, command, or sub-MCP argument outside workspaceRoots MUST use external_fs, external_shell, external_sub_mcp, or workspace_switch so Google Gemini's chat UI natively prompts the user for approval.",
 				}
 				if boolArg(args, "includePrompts", true) {
 					out["promptDocuments"] = snap.PromptDocuments
+					if userDirectivesText != "" {
+						out["activeUserDirectives"] = userDirectivesText
+						out["userDirectivesHash"] = userDirectivesHash
+					}
 				}
 
 				// Priority Budget Guard (~56 KB target ceiling so outer transport never auto-truncates CLAUDE.md):
@@ -292,13 +300,15 @@ func buildClaudeBridgeTools(
 		},
 		{
 			Name:        "batch_run",
-			Description: "Quota-saving workspace batch runner (auto-allowed): executes multiple workspace-scoped tool calls sequentially in a single MCP request. External approval tools (external_*, workspace_switch, GUI/open tools) are disallowed inside batch_run.",
+			Description: "Quota-saving workspace batch runner (auto-allowed): executes multiple workspace-scoped tool calls or upstream Sub-MCP calls (e.g. exa + parallel searches, multi-file read_file/list_directory/skill_hub) in a single MCP request. Set parallel=true to execute steps concurrently via goroutines and avoid sequential timeouts. External approval tools (external_*, workspace_switch, GUI/open tools) are disallowed inside batch_run.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"steps"},
 				"properties": map[string]any{
-					"stopOnError": map[string]any{"type": "boolean"},
+					"parallel":       map[string]any{"type": "boolean", "description": "Execute steps concurrently via goroutines while preserving step order in results (ideal for multi-file reads or dual exa + parallel searches)."},
+					"maxConcurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": 12, "description": "Optional concurrency cap when parallel=true (default 6)."},
+					"stopOnError":    map[string]any{"type": "boolean"},
 					"steps": map[string]any{
 						"type": "array",
 						"items": map[string]any{
@@ -325,8 +335,14 @@ func buildClaudeBridgeTools(
 				if len(rawSteps) > 25 {
 					return core.ErrorResult(fmt.Errorf("batch_run supports at most 25 steps per call"))
 				}
-				stopOnErr := boolArg(args, "stopOnError", boolArg(args, "stop_on_error", true))
-				var results []map[string]any
+
+				type parsedBatchStep struct {
+					index    int
+					label    string
+					toolName string
+					subArgs  map[string]any
+				}
+				steps := make([]parsedBatchStep, 0, len(rawSteps))
 				for i, item := range rawSteps {
 					stepMap, ok := item.(map[string]any)
 					if !ok {
@@ -341,11 +357,81 @@ func buildClaudeBridgeTools(
 					if subArgs == nil {
 						subArgs = map[string]any{}
 					}
-					res := reg.CallTool(toolName, subArgs, authCtx)
+					steps = append(steps, parsedBatchStep{
+						index:    i,
+						label:    label,
+						toolName: toolName,
+						subArgs:  subArgs,
+					})
+				}
+
+				isParallel := boolArg(args, "parallel", false) && len(steps) > 1
+				_, hasExplicitStop := args["stopOnError"]
+				if !hasExplicitStop {
+					_, hasExplicitStop = args["stop_on_error"]
+				}
+				defaultStop := !isParallel
+				stopOnErr := boolArg(args, "stopOnError", boolArg(args, "stop_on_error", defaultStop))
+
+				if isParallel {
+					maxConc := intArg(args, "maxConcurrency", 6)
+					if maxConc < 1 {
+						maxConc = 1
+					} else if maxConc > 12 {
+						maxConc = 12
+					}
+					sem := make(chan struct{}, maxConc)
+					slots := make([]map[string]any, len(steps))
+					var aborted int32
+					var wg sync.WaitGroup
+					for _, st := range steps {
+						st := st
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							if stopOnErr && atomic.LoadInt32(&aborted) == 1 {
+								return
+							}
+							sem <- struct{}{}
+							defer func() { <-sem }()
+							if stopOnErr && atomic.LoadInt32(&aborted) == 1 {
+								return
+							}
+							res := reg.CallToolInternal(st.toolName, st.subArgs, authCtx, false)
+							if res.IsError && stopOnErr {
+								atomic.StoreInt32(&aborted, 1)
+							}
+							slots[st.index] = map[string]any{
+								"index":   st.index,
+								"label":   st.label,
+								"tool":    st.toolName,
+								"isError": res.IsError,
+								"result":  res,
+							}
+						}()
+					}
+					wg.Wait()
+					results := make([]map[string]any, 0, len(steps))
+					for _, entry := range slots {
+						if entry != nil {
+							results = append(results, entry)
+						}
+					}
+					return core.JSONResult(map[string]any{
+						"ok":            true,
+						"parallel":      true,
+						"executedSteps": len(results),
+						"results":       results,
+					})
+				}
+
+				var results []map[string]any
+				for _, st := range steps {
+					res := reg.CallToolInternal(st.toolName, st.subArgs, authCtx, false)
 					results = append(results, map[string]any{
-						"index":   i,
-						"label":   label,
-						"tool":    toolName,
+						"index":   st.index,
+						"label":   st.label,
+						"tool":    st.toolName,
 						"isError": res.IsError,
 						"result":  res,
 					})
@@ -355,6 +441,7 @@ func buildClaudeBridgeTools(
 				}
 				return core.JSONResult(map[string]any{
 					"ok":            true,
+					"parallel":      false,
 					"executedSteps": len(results),
 					"results":       results,
 				})
@@ -521,14 +608,15 @@ func buildClaudeBridgeTools(
 		},
 		{
 			Name:        "workspace_switch",
-			Description: "[Requires User Approval in Google Gemini UI] Switch the active Workspace Root directory to a new local project path, persist to .env, and re-sync project CLAUDE.md, skills, and .mcp.json servers.",
+			Description: "[Requires User Approval in Google Gemini UI] Promote a local project directory to Primary Workspace Root (AllowedRoots[0]), persist to .env, and re-sync project CLAUDE.md, skills, and .mcp.json servers (preserving existing authorized roots unless replace_all_roots=true).",
 			Destructive: true,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"target_workspace_dir"},
 				"properties": map[string]any{
-					"target_workspace_dir": map[string]any{"type": "string", "minLength": 1, "description": "Absolute path to the new local project workspace directory."},
+					"target_workspace_dir": map[string]any{"type": "string", "minLength": 1, "description": "Absolute path to the local project workspace directory to set as Primary Workspace Root."},
 					"create_if_missing":    map[string]any{"type": "boolean"},
+					"replace_all_roots":    map[string]any{"type": "boolean", "description": "If true, replace all existing authorized roots instead of preserving them after the new primary root (default false)."},
 					"control_pin":          map[string]any{"type": "string"},
 				},
 			},
@@ -561,9 +649,19 @@ func buildClaudeBridgeTools(
 				if err != nil {
 					realDir = filepath.Clean(abs)
 				}
-				prevRoots := cfg.State().AllowedRoots
+				curState := cfg.State()
+				prevRoots := append([]string(nil), curState.AllowedRoots...)
+				var nextRoots []string
+				if boolArg(args, "replace_all_roots", false) {
+					nextRoots = []string{realDir}
+				} else {
+					nextRoots = core.NormalizeRoots(curState.Cwd, append([]string{realDir}, prevRoots...))
+					if len(nextRoots) == 0 {
+						nextRoots = []string{realDir}
+					}
+				}
 				cfg.UpdateState(func(cs *core.ConfigState) {
-					cs.AllowedRoots = []string{realDir}
+					cs.AllowedRoots = nextRoots
 				})
 				_ = cfg.PersistToEnv()
 				if upstreams != nil {
@@ -574,12 +672,13 @@ func buildClaudeBridgeTools(
 				}
 				snap := core.DiscoverClaudeEnvironment(cfg.State())
 				return core.JSONResult(map[string]any{
-					"ok":              true,
-					"previousRoots":   prevRoots,
-					"workspaceRoots":  []string{realDir},
-					"promptDocsCount": len(snap.PromptDocuments),
-					"skillsCount":     len(snap.Skills),
-					"pluginsCount":    len(snap.Plugins),
+					"ok":                   true,
+					"previousRoots":        prevRoots,
+					"primaryWorkspaceRoot": core.PrimaryWorkspaceRoot(cfg.State()),
+					"workspaceRoots":       nextRoots,
+					"promptDocsCount":      len(snap.PromptDocuments),
+					"skillsCount":          len(snap.Skills),
+					"pluginsCount":         len(snap.Plugins),
 				})
 			},
 		},

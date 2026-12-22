@@ -206,9 +206,11 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 
-	// Strict loopback enforcement in local-only mode
+	// Strict loopback enforcement in local-only mode (allowing top-level browser 302 redirects to GET /api/oauth/mcp/callback protected by cryptographic state)
 	if st.ConnectionMode == "local" {
-		if !s.Auth.IsDirectLoopback(r) || !s.Auth.IsLoopbackHostHeader(r) || s.Auth.HasCrossSiteWebOrigin(r) {
+		baseP := st.PublicBasePath()
+		isMCPOAuthCallback := r.Method == http.MethodGet && (p == "/api/oauth/mcp/callback" || (baseP != "" && p == baseP+"/api/oauth/mcp/callback"))
+		if !s.Auth.IsDirectLoopback(r) || !s.Auth.IsLoopbackHostHeader(r) || (!isMCPOAuthCallback && s.Auth.HasCrossSiteWebOrigin(r)) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

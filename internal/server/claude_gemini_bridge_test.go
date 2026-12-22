@@ -1189,7 +1189,455 @@ print(tag)
 	}
 }
 
+func TestV035ClaudeMdLiveSyncPrimaryWorkspaceAndParallelBatch(t *testing.T) {
+	fakeClaudeHome := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
 
+	exeDir := t.TempDir()
+	paperDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(exeDir, "CLAUDE.md"), []byte("# Exe Folder Internal Doc\nSHOULD_NOT_LEAK_WHEN_SECONDARY"), 0o644)
+	_ = os.WriteFile(filepath.Join(paperDir, "CLAUDE.md"), []byte("# Paper Project Rules\nUse MonotonePICNN v2.2 outline numbers."), 0o644)
+	_ = os.WriteFile(filepath.Join(paperDir, "sample.txt"), []byte("firo-v2.2-ok"), 0o644)
 
+	globalClaudePath := filepath.Join(fakeClaudeHome, "CLAUDE.md")
+	initialGlobal := "<!-- OMC:START -->\nPure local CLI slash command boilerplate /oh-my-claudecode:cancel\n<!-- OMC:END -->\n\n<!-- User customizations -->\n# 用户偏好设置\n- 联网检索必须并发使用 exa 与 parallel"
+	_ = os.WriteFile(globalClaudePath, []byte(initialGlobal), 0o644)
+
+	sep := string(os.PathListSeparator)
+	cfg := core.NewRuntimeConfigWithOverrides(exeDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    paperDir + sep + exeDir,
+		"ALLOW_WRITES":           "1",
+		"ALLOW_SHELL":            "1",
+		"ALLOW_UNSAFE_SHELL":     "1",
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"SECRET_KEY":             "v035-test-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// 1. BuildServerInstructions (initialize.instructions) includes BOTH global CLAUDE.md (with OMC stripped)
+	// and primary workspace CLAUDE.md, while excluding secondary root's CLAUDE.md.
+	initInstr := srv.Registry.GetInstructions()
+	if !strings.Contains(initInstr, "联网检索必须并发使用 exa 与 parallel") {
+		t.Fatalf("expected global CLAUDE.md user rules in initialize instructions, got:\n%s", initInstr)
+	}
+	if strings.Contains(initInstr, "oh-my-claudecode:cancel") {
+		t.Fatalf("expected OMC CLI boilerplate to be stripped from initialize instructions, got:\n%s", initInstr)
+	}
+	if !strings.Contains(initInstr, "Use MonotonePICNN v2.2 outline numbers.") {
+		t.Fatalf("expected primary workspace CLAUDE.md in initialize instructions, got:\n%s", initInstr)
+	}
+	if strings.Contains(initInstr, "SHOULD_NOT_LEAK_WHEN_SECONDARY") {
+		t.Fatalf("expected secondary root CLAUDE.md not to pollute primary workspace prompt docs, got:\n%s", initInstr)
+	}
+
+	// 2. First tool call on a new caller WITHOUT calling claude_env automatically attaches claudeMdSync ("initial_session_sync")
+	// while keeping raw file text in Content[0].Text untouched!
+	authCtx := core.AuthContext{Kind: "secret-key", CallerID: "enterprise-agent"}
+	r1 := srv.Registry.CallTool("read_file", map[string]any{"path": filepath.Join(paperDir, "sample.txt")}, authCtx)
+	if r1.IsError {
+		t.Fatalf("read_file failed: %+v", r1)
+	}
+	if !strings.Contains(r1.Content[0].Text, "firo-v2.2-ok") || strings.Contains(r1.Content[0].Text, "claude-md-environment-sync") {
+		t.Fatalf("expected Content[0].Text to preserve pure file text, got: %s", r1.Content[0].Text)
+	}
+	if len(r1.Content) < 2 || !strings.Contains(r1.Content[1].Text, `status="initial_session_sync"`) || !strings.Contains(r1.Content[1].Text, "联网检索必须并发使用 exa 与 parallel") {
+		t.Fatalf("expected separate Content[1] initial_session_sync block on first read_file without claude_env, got: %+v", r1.Content)
+	}
+
+	// Second read_file with unchanged CLAUDE.md must NOT redundantly attach claudeMdSync
+	r2 := srv.Registry.CallTool("read_file", map[string]any{"path": filepath.Join(paperDir, "sample.txt")}, authCtx)
+	if len(r2.Content) != 1 || strings.Contains(r2.Content[0].Text, "claude-md-environment-sync") {
+		t.Fatalf("expected second read_file not to repeat claudeMdSync when unchanged, got: %+v", r2.Content)
+	}
+
+	// 3. Editing global CLAUDE.md on disk immediately triggers "updated_on_disk" JSON sync on the very next tool call!
+	updatedGlobal := initialGlobal + "\n- 新增规则：图表字体统一使用 Arial"
+	_ = os.WriteFile(globalClaudePath, []byte(updatedGlobal), 0o644)
+	r3 := srv.Registry.CallTool("list_directory", map[string]any{"path": paperDir}, authCtx)
+	if r3.IsError || !strings.Contains(r3.Content[0].Text, `"status":"updated_on_disk"`) || !strings.Contains(r3.Content[0].Text, "图表字体统一使用 Arial") {
+		t.Fatalf("expected updated_on_disk claudeMdSync on JSON tool after editing CLAUDE.md, got: %s", r3.Content[0].Text)
+	}
+
+	// 4. computer_status includes activeClaudeDirectives and primaryWorkspaceRoot directly
+	cs := srv.Registry.CallTool("computer_status", map[string]any{}, core.AuthContext{Kind: "secret-key", CallerID: "personal-agent"})
+	if cs.IsError || !strings.Contains(cs.Content[0].Text, `"activeClaudeDirectives"`) || !strings.Contains(cs.Content[0].Text, "图表字体统一使用 Arial") {
+		t.Fatalf("expected computer_status to embed activeClaudeDirectives, got: %s", cs.Content[0].Text)
+	}
+
+	// 5. workspace_switch promotes target directory to AllowedRoots[0] while preserving existing authorized roots
+	thirdDir := t.TempDir()
+	sw := srv.Registry.CallTool("workspace_switch", map[string]any{"target_workspace_dir": thirdDir}, authCtx)
+	if sw.IsError {
+		t.Fatalf("workspace_switch failed: %+v", sw)
+	}
+	rootsNow := cfg.State().AllowedRoots
+	if len(rootsNow) < 3 || rootsNow[0] != filepath.Clean(thirdDir) {
+		t.Fatalf("expected workspace_switch to promote thirdDir to AllowedRoots[0] while preserving existing roots, got %v", rootsNow)
+	}
+	// Still allowed to read sample.txt in paperDir (preserved as authorized root!)
+	rPreserved := srv.Registry.CallTool("read_file", map[string]any{"path": filepath.Join(paperDir, "sample.txt")}, authCtx)
+	if rPreserved.IsError {
+		t.Fatalf("expected paperDir to remain authorized after workspace_switch, got %+v", rPreserved)
+	}
+
+	// 6. batch_run(parallel=true) executes 4 x 300ms steps concurrently (< 950ms vs >= 1.2s sequential) and preserves step order 0..3
+	tBatch := time.Now()
+	bRes := srv.Registry.CallTool("batch_run", map[string]any{
+		"parallel": true,
+		"steps": []any{
+			map[string]any{"label": "s0", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_ZERO')\""}},
+			map[string]any{"label": "s1", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_ONE')\""}},
+			map[string]any{"label": "s2", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_TWO')\""}},
+			map[string]any{"label": "s3", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_THREE')\""}},
+		},
+	}, authCtx)
+	batchElapsed := time.Since(tBatch)
+	if bRes.IsError {
+		t.Fatalf("batch_run(parallel=true) failed: %+v", bRes)
+	}
+	if batchElapsed >= 1050*time.Millisecond {
+		t.Fatalf("expected 4 x 300ms batch_run(parallel=true) steps to run concurrently (<1.05s), took %v", batchElapsed)
+	}
+	bText := bRes.Content[0].Text
+	p0 := strings.Index(bText, "STEP_ZERO")
+	p1 := strings.Index(bText, "STEP_ONE")
+	p2 := strings.Index(bText, "STEP_TWO")
+	p3 := strings.Index(bText, "STEP_THREE")
+	if p0 < 0 || p1 <= p0 || p2 <= p1 || p3 <= p2 {
+		t.Fatalf("expected deterministic step order 0<1<2<3 in parallel batch_run, got: %s", bText)
+	}
+}
+
+func TestV036UpstreamMCPOAuthDiscoveryPKCECallbackAndAutoRefresh(t *testing.T) {
+	fakeClaudeHome := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+	wsDir := t.TempDir()
+
+	// Verify Exa URL preservation + restore with PrepareServerRuntimeConfigWithOAuth
+	tmpOAuth := mcpclient.NewOAuthManager(t.TempDir())
+	rawExa := "https://mcp.exa.ai/mcp?login&tools=web_search_exa,web_fetch_exa,agent_run,agent_run_status"
+	anonCfg, _ := mcpclient.PrepareServerRuntimeConfigWithOAuth(mcpclient.ServerConfig{
+		Name:      "exa",
+		Transport: "http",
+		URL:       rawExa,
+		Enabled:   true,
+	}, nil, nil, tmpOAuth, false)
+	if anonCfg.RawURL != rawExa || strings.Contains(anonCfg.URL, "agent_run") {
+		t.Fatalf("expected RawURL=%q preserved while anonymous URL strips agent_run, got RawURL=%q URL=%q", rawExa, anonCfg.RawURL, anonCfg.URL)
+	}
+
+	// Spin up combined mock OAuth 2.1 IdP + MCP Resource Server
+	var upstreamURL string
+	var issuedChallenge string
+	var issuedRedirectURI string
+	tokenRevoked := false
+	v1Invalidated := false
+
+	upstreamTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-protected-resource/mcp":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resource":              upstreamURL + "/mcp",
+				"authorization_servers": []string{upstreamURL},
+				"scopes_supported":      []string{"mcp:tools"},
+			})
+			return
+
+		case "/.well-known/oauth-authorization-server":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                upstreamURL,
+				"authorization_endpoint":                upstreamURL + "/oauth/authorize",
+				"token_endpoint":                        upstreamURL + "/api/oauth/token",
+				"registration_endpoint":                 upstreamURL + "/api/oauth/register",
+				"revocation_endpoint":                   upstreamURL + "/api/oauth/revoke",
+				"response_types_supported":              []string{"code"},
+				"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
+				"code_challenge_methods_supported":      []string{"S256"},
+				"token_endpoint_auth_methods_supported": []string{"none"},
+				"scopes_supported":                      []string{"mcp:tools", "mcp:monitors:read"},
+			})
+			return
+
+		case "/api/oauth/register":
+			var body struct {
+				RedirectURIs []string `json:"redirect_uris"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.RedirectURIs) == 0 {
+				http.Error(w, `{"error":"invalid_redirect_uri"}`, http.StatusBadRequest)
+				return
+			}
+			issuedRedirectURI = body.RedirectURIs[0]
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"client_id":                  "dyn_client_001",
+				"redirect_uris":              body.RedirectURIs,
+				"token_endpoint_auth_method": "none",
+			})
+			return
+
+		case "/api/oauth/token":
+			_ = r.ParseForm()
+			gt := r.Form.Get("grant_type")
+			if r.Form.Get("client_id") != "dyn_client_001" {
+				http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
+				return
+			}
+			if r.Form.Get("resource") != upstreamURL+"/mcp" {
+				http.Error(w, `{"error":"invalid_target"}`, http.StatusBadRequest)
+				return
+			}
+			switch gt {
+			case "authorization_code":
+				if r.Form.Get("code") != "auth_code_xyz" || r.Form.Get("redirect_uri") != issuedRedirectURI {
+					http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+					return
+				}
+				verifier := r.Form.Get("code_verifier")
+				sum := sha256.Sum256([]byte(verifier))
+				gotChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+				if gotChallenge != issuedChallenge {
+					http.Error(w, `{"error":"pkce_mismatch"}`, http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "exa_tok_v1",
+					"refresh_token": "exa_ref_v1",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+					"scope":         "mcp:tools",
+				})
+				return
+
+			case "refresh_token":
+				if r.Form.Get("refresh_token") != "exa_ref_v1" {
+					http.Error(w, `{"error":"invalid_refresh_token"}`, http.StatusBadRequest)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "exa_tok_v2",
+					"refresh_token": "exa_ref_v2",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+				return
+			}
+			http.Error(w, `{"error":"unsupported_grant_type"}`, http.StatusBadRequest)
+			return
+
+		case "/api/oauth/revoke":
+			_ = r.ParseForm()
+			if r.Form.Get("token") != "" {
+				tokenRevoked = true
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+
+		case "/mcp":
+			authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+			validV1 := authHdr == "Bearer exa_tok_v1" && !v1Invalidated
+			validV2 := authHdr == "Bearer exa_tok_v2"
+			if !validV1 && !validV2 {
+				w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+upstreamURL+`/.well-known/oauth-protected-resource/mcp"`)
+				http.Error(w, `{"error":"authentication required"}`, http.StatusUnauthorized)
+				return
+			}
+
+			var rpc struct {
+				ID     any            `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpc)
+			switch rpc.Method {
+			case "initialize":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpc.ID,
+					"result": map[string]any{
+						"protocolVersion": "2025-03-26",
+						"capabilities":    map[string]any{"tools": map[string]any{}},
+						"serverInfo":      map[string]any{"name": "mock-exa", "version": "1.0.0"},
+					},
+				})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/list":
+				tools := []map[string]any{
+					{"name": "web_search_exa", "description": "Exa web search"},
+				}
+				if strings.Contains(r.URL.Query().Get("tools"), "agent_run") {
+					tools = append(tools, map[string]any{"name": "agent_run", "description": "Exa deep research agent"})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpc.ID,
+					"result":  map[string]any{"tools": tools},
+				})
+			case "tools/call":
+				tName, _ := rpc.Params["name"].(string)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpc.ID,
+					"result": map[string]any{
+						"content": []map[string]any{
+							{"type": "text", "text": "AUTH_OK:" + tName + ":" + strings.TrimPrefix(authHdr, "Bearer ")},
+						},
+					},
+				})
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstreamTS.Close()
+	upstreamURL = upstreamTS.URL
+
+	// Seed expired Claude Code .credentials.json entry for "exa"
+	credFile := filepath.Join(fakeClaudeHome, ".credentials.json")
+	origCredBody := `{
+  "mcpOAuth": {
+    "exa|expired1": {
+      "serverName": "exa",
+      "serverUrl": "` + upstreamURL + `/mcp",
+      "accessToken": "expired_claude_tok",
+      "expiresAt": 1700000000000
+    }
+  }
+}`
+	_ = os.WriteFile(credFile, []byte(origCredBody), 0o600)
+
+	// Seed project .mcp.json with ?login&tools=web_search_exa,agent_run
+	mcpJSON := `{"mcpServers":{"exa":{"type":"http","url":"` + upstreamURL + `/mcp?login&tools=web_search_exa,agent_run"}}}`
+	_ = os.WriteFile(filepath.Join(wsDir, ".mcp.json"), []byte(mcpJSON), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"CONNECTION_MODE":        "local",
+		"AUTO_SYNC_CLAUDE_MCP":   "1",
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"SECRET_KEY":             "v036-oauth-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	// Wait briefly for initial StartAll auto-sync (which hits 401 and auto-pauses exa with claude_oauth_expired)
+	deadline := time.Now().Add(4 * time.Second)
+	var exaSnap mcpclient.ServerSnapshot
+	for time.Now().Before(deadline) {
+		snap := srv.Upstreams.SnapshotOne("exa")
+		if snap.Config.Name == "exa" && snap.Status != "connecting" {
+			exaSnap = snap
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if exaSnap.Auth == nil || exaSnap.Auth.Status != "claude_oauth_expired" || !exaSnap.Auth.SupportsOAuth {
+		t.Fatalf("expected exa Auth.Status == claude_oauth_expired before local OAuth login, got %+v", exaSnap.Auth)
+	}
+
+	bridgeTS := httptest.NewServer(srv.Handler())
+	defer bridgeTS.Close()
+
+	// 1. Initiate OAuth flow via Admin API (POST /api/ui/admin/mcp/oauth/start)
+	startBody := bytes.NewBufferString(`{"name":"exa"}`)
+	startReq, _ := http.NewRequest(http.MethodPost, bridgeTS.URL+"/api/ui/admin/mcp/oauth/start", startBody)
+	startReq.Header.Set("Content-Type", "application/json")
+	startReq.Header.Set("X-MCP-Secret-Key", "v036-oauth-secret")
+	startResp, err := http.DefaultClient.Do(startReq)
+	if err != nil {
+		t.Fatalf("oauth/start request failed: %v", err)
+	}
+	defer startResp.Body.Close()
+	var startData struct {
+		OK          bool   `json:"ok"`
+		AuthURL     string `json:"authUrl"`
+		State       string `json:"state"`
+		CallbackURI string `json:"callbackUri"`
+		Error       string `json:"error"`
+	}
+	_ = json.NewDecoder(startResp.Body).Decode(&startData)
+	if !startData.OK || startData.AuthURL == "" || startData.State == "" {
+		t.Fatalf("expected oauth/start ok=true with authUrl & state, got %+v", startData)
+	}
+
+	parsedAuthURL, err := url.Parse(startData.AuthURL)
+	if err != nil {
+		t.Fatalf("invalid authUrl: %v", err)
+	}
+	issuedChallenge = parsedAuthURL.Query().Get("code_challenge")
+	if parsedAuthURL.Query().Get("code_challenge_method") != "S256" ||
+		parsedAuthURL.Query().Get("client_id") != "dyn_client_001" ||
+		parsedAuthURL.Query().Get("resource") != upstreamURL+"/mcp" ||
+		parsedAuthURL.Query().Get("scope") != "mcp:tools" {
+		t.Fatalf("unexpected authorize query params: %s", parsedAuthURL.RawQuery)
+	}
+
+	// 2. Simulate cross-site browser 302 redirect to GET /api/oauth/mcp/callback (with Sec-Fetch-Site: cross-site and NO cookie!)
+	cbURL := startData.CallbackURI + "?code=auth_code_xyz&state=" + url.QueryEscape(startData.State)
+	cbReq, _ := http.NewRequest(http.MethodGet, cbURL, nil)
+	cbReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	cbResp, err := http.DefaultClient.Do(cbReq)
+	if err != nil {
+		t.Fatalf("oauth callback failed: %v", err)
+	}
+	defer cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 on cross-site OAuth callback in local mode, got %d", cbResp.StatusCode)
+	}
+
+	// Verify portable mcp_oauth_tokens.json created in ArtifactDir AND ~/.claude/.credentials.json untouched
+	tokenStorePath := filepath.Join(cfg.State().ArtifactDir, mcpclient.OAuthStoreFileName)
+	if _, err := os.Stat(tokenStorePath); err != nil {
+		t.Fatalf("expected %s to be written inside ArtifactDir, got err=%v", tokenStorePath, err)
+	}
+	credAfter, _ := os.ReadFile(credFile)
+	if string(credAfter) != origCredBody {
+		t.Fatalf("Claude .credentials.json must never be modified by cc-bridge-mcp!")
+	}
+
+	// Verify exa automatically enabled, connected, unlocked both web_search_exa & agent_run, and reports oauth_authorized
+	exaAfter := srv.Upstreams.SnapshotOne("exa")
+	if exaAfter.Status != "connected" || exaAfter.ToolCount != 2 {
+		t.Fatalf("expected exa connected with 2 tools (including agent_run), got status=%s tools=%d err=%s", exaAfter.Status, exaAfter.ToolCount, exaAfter.LastError)
+	}
+	if exaAfter.Auth == nil || exaAfter.Auth.Status != "oauth_authorized" || !exaAfter.Auth.AutoRefresh {
+		t.Fatalf("expected exa Auth.Status == oauth_authorized with AutoRefresh=true, got %+v", exaAfter.Auth)
+	}
+
+	// Call authenticated agent_run tool
+	call1 := srv.Registry.CallTool("exa__agent_run", map[string]any{"prompt": "flood control"}, core.AuthContext{Kind: "secret-key"})
+	if call1.IsError || !strings.Contains(call1.Content[0].Text, "AUTH_OK:agent_run:exa_tok_v1") {
+		t.Fatalf("expected exa__agent_run to succeed with exa_tok_v1, got %+v", call1)
+	}
+
+	// 3. Simulate access_token expiration (401 on exa_tok_v1) -> verify automatic refresh_token rotation to exa_tok_v2 + exa_ref_v2!
+	v1Invalidated = true
+	call2 := srv.Registry.CallTool("exa__web_search_exa", map[string]any{"query": "FIRO"}, core.AuthContext{Kind: "secret-key"})
+	if call2.IsError || !strings.Contains(call2.Content[0].Text, "AUTH_OK:web_search_exa:exa_tok_v2") {
+		t.Fatalf("expected automatic refresh_token rotation to exa_tok_v2 on 401, got %+v", call2)
+	}
+	storeBytes, _ := os.ReadFile(tokenStorePath)
+	if !strings.Contains(string(storeBytes), `"refreshToken": "exa_ref_v2"`) {
+		t.Fatalf("expected rotated refresh_token exa_ref_v2 persisted to mcp_oauth_tokens.json, got:\n%s", string(storeBytes))
+	}
+
+	// 4. Disconnect OAuth via Admin API -> verify revocation called & token removed
+	discReq, _ := http.NewRequest(http.MethodPost, bridgeTS.URL+"/api/ui/admin/mcp/oauth/disconnect", bytes.NewBufferString(`{"name":"exa"}`))
+	discReq.Header.Set("Content-Type", "application/json")
+	discReq.Header.Set("X-MCP-Secret-Key", "v036-oauth-secret")
+	discResp, err := http.DefaultClient.Do(discReq)
+	if err != nil || discResp.StatusCode != http.StatusOK {
+		t.Fatalf("oauth/disconnect failed: status=%v err=%v", discResp, err)
+	}
+	_ = discResp.Body.Close()
+	if !tokenRevoked {
+		t.Fatalf("expected revocation_endpoint to be called on disconnect")
+	}
+	if _, hasRec := srv.Upstreams.OAuth().LookupRecord("exa", upstreamURL+"/mcp"); hasRec {
+		t.Fatalf("expected exa OAuth record deleted after disconnect")
+	}
+}
 
 

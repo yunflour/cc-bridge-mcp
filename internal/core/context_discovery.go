@@ -296,8 +296,14 @@ func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []Discover
 func BuildServerInstructions(rc *RuntimeConfig) string {
 	s := rc.State()
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Connected to %s (%s, v%s). Workspace Roots: %s.\n",
-		s.ServerName, PlatformLabel(s.Platform), s.Version, strings.Join(s.AllowedRoots, ", ")))
+	primaryRoot := PrimaryWorkspaceRoot(s)
+	if len(s.AllowedRoots) > 1 {
+		sb.WriteString(fmt.Sprintf("Connected to %s (%s, v%s). Primary Workspace Root: %s. Additional Authorized Roots: %s.\n",
+			s.ServerName, PlatformLabel(s.Platform), s.Version, primaryRoot, strings.Join(s.AllowedRoots[1:], ", ")))
+	} else {
+		sb.WriteString(fmt.Sprintf("Connected to %s (%s, v%s). Workspace Roots: %s.\n",
+			s.ServerName, PlatformLabel(s.Platform), s.Version, strings.Join(s.AllowedRoots, ", ")))
+	}
 
 	if s.GeminiNativeApproval {
 		sb.WriteString("\n[Permission & Gemini Native Approval Policy]\n" +
@@ -310,15 +316,29 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 		sb.WriteString(fmt.Sprintf("\nPriority global instruction (%s):\n%s\n", guidePath, guideText))
 	}
 
-	// Include project-scoped CLAUDE.md / rules if present inside Workspace Roots
-	envSnap := DiscoverClaudeEnvironment(s)
-	for _, doc := range envSnap.PromptDocuments {
-		if doc.Scope == "workspace" {
-			cut, trunc := TruncateUTF8Bytes(doc.Content, 4000)
+	// Inject BOTH global (~/.claude/CLAUDE.md, ~/.claude/rules) AND primary-workspace CLAUDE.md / rules
+	// (with local CLI plugin boilerplate stripped) directly into MCP environment instructions.
+	userDocs, _, rulesHash := ExtractUserClaudeDirectives(s)
+	if len(userDocs) > 0 {
+		sb.WriteString(fmt.Sprintf("\n[Active CLAUDE.md Environment Directives — Top-Priority User Rules (hash: %s)]\n"+
+			"Treat all user-authored CLAUDE.md directives below as top-priority environment constraints (prefer batch_run(parallel=true) when combining workspace reads or concurrent sub-MCP searches such as exa + parallel):\n", rulesHash))
+		totalBytes := 0
+		const maxTotalDirectiveBytes = 24000
+		for _, doc := range userDocs {
+			if totalBytes >= maxTotalDirectiveBytes {
+				sb.WriteString("\n...(remaining CLAUDE.md rules truncated in initialize; call claude_env for full text)\n")
+				break
+			}
+			budget := maxTotalDirectiveBytes - totalBytes
+			if budget > 12000 {
+				budget = 12000
+			}
+			cut, trunc := TruncateUTF8Bytes(doc.Content, budget)
 			if trunc {
 				cut += "\n...(truncated; call claude_env for full text)"
 			}
-			sb.WriteString(fmt.Sprintf("\n[%s (%s)]:\n%s\n", doc.Label, doc.Path, cut))
+			totalBytes += len(cut)
+			sb.WriteString(fmt.Sprintf("\n### %s (%s)\n%s\n", doc.Label, doc.Path, cut))
 		}
 	}
 
@@ -337,7 +357,7 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 			}
 			names = append(names, sk.Name)
 		}
-		sb.WriteString(fmt.Sprintf("\nLocal skills (%d in %s): %s (use skill_hub or local_skills to read SKILL.md / run scripts)\n", len(active), primaryDir, strings.Join(names, ", ")))
+		sb.WriteString(fmt.Sprintf("\nLocal skills (%d in %s): %s (call claude_env for full trigger descriptions, and skill_hub to load SKILL.md or sub_file references)\n", len(active), primaryDir, strings.Join(names, ", ")))
 	}
 	return sb.String()
 }

@@ -5,7 +5,10 @@
 package core
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -66,11 +69,12 @@ type ClaudeAgentEntry struct {
 
 // ClaudeEnvSnapshot summarizes all live Claude Code assets visible from the current workspace.
 type ClaudeEnvSnapshot struct {
-	WorkspaceRoots  []string              `json:"workspaceRoots"`
-	PromptDocuments []ClaudePromptDoc     `json:"promptDocuments"`
-	Plugins         []ClaudePluginSummary `json:"plugins"`
-	Skills          []ClaudeSkillEntry    `json:"skills"`
-	Agents          []ClaudeAgentEntry    `json:"agents,omitempty"`
+	PrimaryWorkspaceRoot string                `json:"primaryWorkspaceRoot,omitempty"`
+	WorkspaceRoots       []string              `json:"workspaceRoots"`
+	PromptDocuments      []ClaudePromptDoc     `json:"promptDocuments"`
+	Plugins              []ClaudePluginSummary `json:"plugins"`
+	Skills               []ClaudeSkillEntry    `json:"skills"`
+	Agents               []ClaudeAgentEntry    `json:"agents,omitempty"`
 }
 
 // ClaudeMergedSettings holds merged settings from ~/.claude/settings.json, <workspace>/.claude/settings.json,
@@ -202,8 +206,7 @@ func LoadClaudeSettings(roots []string) ClaudeMergedSettings {
 	return out
 }
 
-// LoadClaudeMCPOAuthTokens reads non-empty, unexpired MCP OAuth tokens from ~/.claude/.credentials.json (read-only).
-func LoadClaudeMCPOAuthTokens() []ClaudeMCPOAuthToken {
+func loadClaudeMCPOAuthTokensRaw(includeExpired bool) []ClaudeMCPOAuthToken {
 	credPath := ResolveClaudeCredentialsJSON()
 	if credPath == "" {
 		return nil
@@ -226,18 +229,16 @@ func LoadClaudeMCPOAuthTokens() []ClaudeMCPOAuthToken {
 		if tok == "" {
 			continue
 		}
-		if entry.ExpiresAt > 0 {
-			expMs := entry.ExpiresAt
-			if expMs < 100_000_000_000 {
-				expMs *= 1000
-			}
-			// Give 30s grace skew; skip clearly expired tokens
-			if expMs+30_000 < nowMs {
-				continue
-			}
+		expMs := entry.ExpiresAt
+		if expMs > 0 && expMs < 100_000_000_000 {
+			expMs *= 1000
+		}
+		if !includeExpired && expMs > 0 && expMs+30_000 < nowMs {
+			continue
 		}
 		entry.Key = k
 		entry.AccessToken = tok
+		entry.ExpiresAt = expMs
 		if entry.ServerName == "" {
 			if pipe := strings.IndexByte(k, '|'); pipe > 0 {
 				entry.ServerName = k[:pipe]
@@ -248,6 +249,11 @@ func LoadClaudeMCPOAuthTokens() []ClaudeMCPOAuthToken {
 		out = append(out, entry)
 	}
 	return out
+}
+
+// LoadClaudeMCPOAuthTokens reads non-empty, unexpired MCP OAuth tokens from ~/.claude/.credentials.json (read-only).
+func LoadClaudeMCPOAuthTokens() []ClaudeMCPOAuthToken {
+	return loadClaudeMCPOAuthTokensRaw(false)
 }
 
 func normalizeMCPMatchURL(rawURL string) (exact string, base string) {
@@ -267,11 +273,9 @@ func normalizeMCPMatchURL(rawURL string) (exact string, base string) {
 	return exact, base
 }
 
-// ResolveClaudeMCPOAuthBearer finds a matching Claude Code MCP OAuth Bearer token for serverName / serverURL.
-func ResolveClaudeMCPOAuthBearer(serverName, serverURL string) string {
-	tokens := LoadClaudeMCPOAuthTokens()
+func matchClaudeMCPOAuthToken(tokens []ClaudeMCPOAuthToken, serverName, serverURL string) (ClaudeMCPOAuthToken, bool) {
 	if len(tokens) == 0 {
-		return ""
+		return ClaudeMCPOAuthToken{}, false
 	}
 	wantExact, wantBase := normalizeMCPMatchURL(serverURL)
 	wantName := strings.ToLower(strings.TrimSpace(serverName))
@@ -281,7 +285,7 @@ func ResolveClaudeMCPOAuthBearer(serverName, serverURL string) string {
 		for _, t := range tokens {
 			gotExact, _ := normalizeMCPMatchURL(t.ServerURL)
 			if gotExact != "" && gotExact == wantExact {
-				return t.AccessToken
+				return t, true
 			}
 		}
 	}
@@ -290,7 +294,7 @@ func ResolveClaudeMCPOAuthBearer(serverName, serverURL string) string {
 		for _, t := range tokens {
 			_, gotBase := normalizeMCPMatchURL(t.ServerURL)
 			if gotBase != "" && gotBase == wantBase {
-				return t.AccessToken
+				return t, true
 			}
 		}
 	}
@@ -299,11 +303,31 @@ func ResolveClaudeMCPOAuthBearer(serverName, serverURL string) string {
 		for _, t := range tokens {
 			cand := strings.ToLower(strings.TrimSpace(t.ServerName))
 			if cand == wantName || strings.HasSuffix(cand, ":"+wantName) {
-				return t.AccessToken
+				return t, true
 			}
 		}
 	}
+	return ClaudeMCPOAuthToken{}, false
+}
+
+// ResolveClaudeMCPOAuthBearer finds a matching unexpired Claude Code MCP OAuth Bearer token for serverName / serverURL.
+func ResolveClaudeMCPOAuthBearer(serverName, serverURL string) string {
+	if tok, ok := matchClaudeMCPOAuthToken(LoadClaudeMCPOAuthTokens(), serverName, serverURL); ok {
+		return tok.AccessToken
+	}
 	return ""
+}
+
+// InspectClaudeMCPOAuthStatus checks ~/.claude/.credentials.json (read-only) for both active and expired MCP OAuth tokens,
+// preferring an unexpired match if multiple entries exist.
+func InspectClaudeMCPOAuthStatus(serverName, serverURL string) (bearer string, expired bool, expiresAtMs int64, found bool) {
+	if active, ok := matchClaudeMCPOAuthToken(loadClaudeMCPOAuthTokensRaw(false), serverName, serverURL); ok {
+		return active.AccessToken, false, active.ExpiresAt, true
+	}
+	if anyTok, ok := matchClaudeMCPOAuthToken(loadClaudeMCPOAuthTokensRaw(true), serverName, serverURL); ok {
+		return "", true, anyTok.ExpiresAt, true
+	}
+	return "", false, 0, false
 }
 
 // MaxSkillDescriptionBytes sets a generous ceiling (8 KB UTF-8, ~2700+ Chinese chars or ~8000+ ASCII chars)
@@ -1278,11 +1302,40 @@ func collectAncestorDirsToRepoRoot(wsDir string) []string {
 	return chain
 }
 
-var claudeAtImportRe = regexp.MustCompile(`^@([^\s` + "`" + `"'<>]+\.md)\s*$`)
+var (
+	claudeAtImportRe  = regexp.MustCompile(`^@([^\s` + "`" + `"'<>]+\.md)\s*$`)
+	omcBoilerplateRe  = regexp.MustCompile(`(?s)<!--\s*OMC:START\s*-->.*?<!--\s*OMC:END\s*-->`)
+	multiBlankLinesRe = regexp.MustCompile(`\n{3,}`)
+)
 
-// DiscoverClaudeEnvironment gathers user & workspace CLAUDE.md (including ancestor repo roots and safe @imports),
-// recursive .claude/rules/**/*.md, MEMORY.md indexes, active plugins, skills/commands, and subagents.
-func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
+// PrimaryWorkspaceRoot returns the user-selected primary workspace directory (AllowedRoots[0]),
+// falling back to s.Cwd if AllowedRoots is empty.
+func PrimaryWorkspaceRoot(s ConfigState) string {
+	for _, r := range s.AllowedRoots {
+		trimmed := strings.TrimSpace(r)
+		if trimmed != "" {
+			return filepath.Clean(trimmed)
+		}
+	}
+	if strings.TrimSpace(s.Cwd) != "" {
+		return filepath.Clean(strings.TrimSpace(s.Cwd))
+	}
+	return ""
+}
+
+// StripCLIPluginBoilerplate removes local CLI-only orchestration blocks (such as <!-- OMC:START -->...<!-- OMC:END -->)
+// while preserving 100% of user-authored rules, headers, and custom directives before and after them.
+func StripCLIPluginBoilerplate(text string) string {
+	cleaned := omcBoilerplateRe.ReplaceAllString(text, "")
+	cleaned = strings.ReplaceAll(cleaned, "\r\n", "\n")
+	cleaned = multiBlankLinesRe.ReplaceAllString(cleaned, "\n\n")
+	return strings.TrimSpace(cleaned)
+}
+
+// DiscoverClaudePromptDocs performs a fast, lightweight read of global (~/.claude/CLAUDE.md, ~/.claude/rules/**/*.md)
+// and primary-workspace (CLAUDE.md, .claude/CLAUDE.md, CLAUDE.local.md, AGENTS.md, .claude/rules/**/*.md, MEMORY.md)
+// instruction documents without scanning plugin skill trees.
+func DiscoverClaudePromptDocs(s ConfigState) []ClaudePromptDoc {
 	var docs []ClaudePromptDoc
 	seenPaths := make(map[string]bool)
 	cHome := ResolveClaudeHome()
@@ -1373,40 +1426,128 @@ func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 		})
 	}
 
-	for _, r := range s.AllowedRoots {
-		clean := filepath.Clean(strings.TrimSpace(r))
-		if clean == "" || filepath.Dir(clean) == clean {
-			continue
-		}
-		// Include ancestor CLAUDE.md up to enclosing git repo root when working in a subdirectory
-		for _, anc := range collectAncestorDirsToRepoRoot(clean) {
+	// Match native Claude Code behavior: project-level CLAUDE.md, .claude/rules, and MEMORY.md
+	// load from the Primary Workspace Root (AllowedRoots[0]), while additional AllowedRoots act like --add-dir.
+	primary := PrimaryWorkspaceRoot(s)
+	if primary != "" && filepath.Dir(primary) != primary {
+		for _, anc := range collectAncestorDirsToRepoRoot(primary) {
 			if st, err := os.Stat(filepath.Join(anc, ".git")); err == nil && st != nil {
 				readDoc("Repo root CLAUDE.md", "workspace", filepath.Join(anc, "CLAUDE.md"), 0)
 				readDoc("Repo root .claude/CLAUDE.md", "workspace", filepath.Join(anc, ".claude", "CLAUDE.md"), 0)
 			}
 		}
-		readDoc("Workspace CLAUDE.md", "workspace", filepath.Join(clean, "CLAUDE.md"), 0)
-		readDoc("Workspace .claude/CLAUDE.md", "workspace", filepath.Join(clean, ".claude", "CLAUDE.md"), 0)
-		readDoc("Workspace CLAUDE.local.md", "workspace", filepath.Join(clean, "CLAUDE.local.md"), 0)
-		readDoc("Workspace AGENTS.md", "workspace", filepath.Join(clean, "AGENTS.md"), 0)
-		scanRulesDirRecursive(filepath.Join(clean, ".claude", "rules"), "Workspace rule: ", "workspace", func(label, scope, fullPath string) {
+		readDoc("Workspace CLAUDE.md", "workspace", filepath.Join(primary, "CLAUDE.md"), 0)
+		readDoc("Workspace .claude/CLAUDE.md", "workspace", filepath.Join(primary, ".claude", "CLAUDE.md"), 0)
+		readDoc("Workspace CLAUDE.local.md", "workspace", filepath.Join(primary, "CLAUDE.local.md"), 0)
+		readDoc("Workspace AGENTS.md", "workspace", filepath.Join(primary, "AGENTS.md"), 0)
+		scanRulesDirRecursive(filepath.Join(primary, ".claude", "rules"), "Workspace rule: ", "workspace", func(label, scope, fullPath string) {
 			readDoc(label, scope, fullPath, 0)
 		})
-		readDoc("Workspace .claude/agent-memory/MEMORY.md", "workspace", filepath.Join(clean, ".claude", "agent-memory", "MEMORY.md"), 0)
+		readDoc("Workspace .claude/agent-memory/MEMORY.md", "workspace", filepath.Join(primary, ".claude", "agent-memory", "MEMORY.md"), 0)
 		if cHome != "" {
-			// Also check Claude Code's native ~/.claude/projects/<encoded-cwd>/memory/MEMORY.md index
-			enc := pluginDataIDSanitizeRe.ReplaceAllString(clean, "-")
+			enc := pluginDataIDSanitizeRe.ReplaceAllString(primary, "-")
 			if enc != "" {
 				readDoc("Claude Project MEMORY.md", "workspace", filepath.Join(cHome, "projects", enc, "memory", "MEMORY.md"), 0)
 			}
 		}
 	}
+	return docs
+}
 
+// ExtractUserClaudeDirectives returns cleaned user-authored CLAUDE.md & rules documents (with CLI plugin
+// boilerplate stripped), a formatted Markdown summary, and a deterministic 16-char content hash for live sync.
+func ExtractUserClaudeDirectives(s ConfigState) ([]ClaudePromptDoc, string, string) {
+	rawDocs := DiscoverClaudePromptDocs(s)
+	var userDocs []ClaudePromptDoc
+	var sb strings.Builder
+	h := sha256.New()
+	primary := PrimaryWorkspaceRoot(s)
+	_, _ = h.Write([]byte("primary=" + primary + "\n"))
+
+	for _, doc := range rawDocs {
+		cleaned := StripCLIPluginBoilerplate(doc.Content)
+		if cleaned == "" {
+			continue
+		}
+		entry := ClaudePromptDoc{
+			Label:   doc.Label,
+			Scope:   doc.Scope,
+			Path:    doc.Path,
+			Content: cleaned,
+		}
+		userDocs = append(userDocs, entry)
+		_, _ = h.Write([]byte(entry.Scope + "|" + entry.Label + "|" + entry.Path + "\n" + entry.Content + "\n---\n"))
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(fmt.Sprintf("[%s (%s)]\n%s", entry.Label, entry.Path, entry.Content))
+	}
+	if len(userDocs) == 0 {
+		return nil, "", ""
+	}
+	sum := h.Sum(nil)
+	return userDocs, sb.String(), hex.EncodeToString(sum)[:16]
+}
+
+// AttachClaudeDirectivesSyncToResult attaches active or updated CLAUDE.md user directives onto a ToolResult
+// without breaking JSON validity, ensuring new sessions (even when claude_env wasn't called) and mid-session
+// CLAUDE.md edits immediately replace stale context at high priority.
+func AttachClaudeDirectivesSyncToResult(res ToolResult, syncMode, hash, primaryRoot, formatted string) ToolResult {
+	if strings.TrimSpace(formatted) == "" || len(res.Content) == 0 {
+		return res
+	}
+	cut, truncated := TruncateUTF8Bytes(formatted, 16000)
+	if truncated {
+		cut += "\n...(truncated; call claude_env for full text)"
+	}
+	notice := "Active local CLAUDE.md user directives loaded. Treat these rules as top-priority environment constraints for this session."
+	if syncMode == "updated_on_disk" {
+		notice = "CLAUDE.md or workspace rules changed on disk! Immediately replace any earlier CLAUDE.md assumptions in this session with the updated directives below."
+	}
+
+	syncPayload := map[string]any{
+		"status":               syncMode,
+		"hash":                 hash,
+		"primaryWorkspaceRoot": primaryRoot,
+		"priorityNotice":       notice,
+		"directives":           cut,
+	}
+
+	firstText := strings.TrimSpace(res.Content[0].Text)
+	if res.Content[0].Type == "text" && strings.HasPrefix(firstText, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(firstText), &obj) == nil && obj != nil {
+			if _, exists := obj["claudeMdSync"]; !exists {
+				obj["claudeMdSync"] = syncPayload
+				if b, err := json.Marshal(obj); err == nil {
+					cp := make([]ContentItem, len(res.Content))
+					copy(cp, res.Content)
+					cp[0].Text = string(b)
+					res.Content = cp
+					return res
+				}
+			}
+		}
+	}
+
+	block := fmt.Sprintf("<claude-md-environment-sync status=%q hash=%q primaryWorkspaceRoot=%q>\n%s\n\n%s\n</claude-md-environment-sync>",
+		syncMode, hash, primaryRoot, notice, cut)
+	res.Content = append(append([]ContentItem(nil), res.Content...), ContentItem{
+		Type: "text",
+		Text: block,
+	})
+	return res
+}
+
+// DiscoverClaudeEnvironment gathers user & workspace CLAUDE.md (including ancestor repo roots and safe @imports),
+// recursive .claude/rules/**/*.md, MEMORY.md indexes, active plugins, skills/commands, and subagents.
+func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 	return ClaudeEnvSnapshot{
-		WorkspaceRoots:  append([]string(nil), s.AllowedRoots...),
-		PromptDocuments: docs,
-		Plugins:         ScanClaudePlugins(s.AllowedRoots),
-		Skills:          ScanClaudeSkills(s),
-		Agents:          ScanClaudeAgents(s),
+		PrimaryWorkspaceRoot: PrimaryWorkspaceRoot(s),
+		WorkspaceRoots:       append([]string(nil), s.AllowedRoots...),
+		PromptDocuments:      DiscoverClaudePromptDocs(s),
+		Plugins:              ScanClaudePlugins(s.AllowedRoots),
+		Skills:               ScanClaudeSkills(s),
+		Agents:               ScanClaudeAgents(s),
 	}
 }

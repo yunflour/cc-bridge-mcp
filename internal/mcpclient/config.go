@@ -35,6 +35,7 @@ type ServerConfig struct {
 	Env           map[string]string `json:"env,omitempty"`
 	Cwd           string            `json:"cwd,omitempty"`
 	URL           string            `json:"url,omitempty"`
+	RawURL        string            `json:"rawUrl,omitempty"` // Unsanitized original URL (e.g. with ?login&tools=... before anonymous fallback)
 	Headers       map[string]string `json:"headers,omitempty"`
 	Enabled       bool              `json:"enabled"`
 	Prefix        string            `json:"prefix,omitempty"`
@@ -42,6 +43,14 @@ type ServerConfig struct {
 	DisabledTools []string          `json:"disabledTools,omitempty"`
 	Source        string            `json:"source,omitempty"`        // "claude-sync" | "manual" | "import"
 	AutoPauseHint string            `json:"autoPauseHint,omitempty"` // Reason when auto-paused due to missing env/auth
+}
+
+// EffectiveRawURL returns RawURL when present, falling back to URL.
+func (c ServerConfig) EffectiveRawURL() string {
+	if r := strings.TrimSpace(c.RawURL); r != "" {
+		return r
+	}
+	return strings.TrimSpace(c.URL)
 }
 
 // ConfigFile is the on-disk JSON schema for mcp_servers.json.

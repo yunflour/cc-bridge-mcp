@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the cc-bridge-mcp release version.
-const Version = "0.3.4"
+const Version = "0.3.6"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)

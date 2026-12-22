@@ -27,14 +27,15 @@ type ToolSnapshot struct {
 
 // ServerSnapshot describes one configured upstream MCP server and its live state.
 type ServerSnapshot struct {
-	Config           ServerConfig   `json:"config"`
-	Status           string         `json:"status"` // "connected" | "connecting" | "offline" | "error" | "disabled"
-	LastError        string         `json:"lastError,omitempty"`
-	StderrTail       string         `json:"stderrTail,omitempty"`
-	ConnectedAt      string         `json:"connectedAt,omitempty"`
-	Tools            []ToolSnapshot `json:"tools"`
-	ToolCount        int            `json:"toolCount"`
-	EnabledToolCount int            `json:"enabledToolCount"`
+	Config           ServerConfig    `json:"config"`
+	Status           string          `json:"status"` // "connected" | "connecting" | "offline" | "error" | "disabled"
+	LastError        string          `json:"lastError,omitempty"`
+	StderrTail       string          `json:"stderrTail,omitempty"`
+	ConnectedAt      string          `json:"connectedAt,omitempty"`
+	Auth             *ServerAuthInfo `json:"auth,omitempty"`
+	Tools            []ToolSnapshot  `json:"tools"`
+	ToolCount        int             `json:"toolCount"`
+	EnabledToolCount int             `json:"enabledToolCount"`
 }
 
 type managedServer struct {
@@ -51,6 +52,7 @@ type managedServer struct {
 type Manager struct {
 	config         *core.RuntimeConfig
 	configPath     string
+	oauth          *OAuthManager
 	onToolsChanged func()
 	probeInterval  time.Duration
 	stopCh         chan struct{}
@@ -63,10 +65,12 @@ type Manager struct {
 
 // NewManager loads mcp_servers.json from ArtifactDir and constructs the Manager.
 func NewManager(cfg *core.RuntimeConfig, onToolsChanged func()) *Manager {
-	path := filepath.Join(cfg.State().ArtifactDir, ConfigFileName)
+	artDir := cfg.State().ArtifactDir
+	path := filepath.Join(artDir, ConfigFileName)
 	m := &Manager{
 		config:         cfg,
 		configPath:     path,
+		oauth:          NewOAuthManager(artDir),
 		onToolsChanged: onToolsChanged,
 		probeInterval:  5 * time.Second,
 		stopCh:         make(chan struct{}),
@@ -93,6 +97,14 @@ func NewManager(cfg *core.RuntimeConfig, onToolsChanged func()) *Manager {
 		}
 	}
 	return m
+}
+
+// OAuth returns the portable upstream MCP OAuth 2.1 manager.
+func (m *Manager) OAuth() *OAuthManager {
+	if m == nil {
+		return nil
+	}
+	return m.oauth
 }
 
 // ConfigPath returns the on-disk path of mcp_servers.json.
@@ -269,6 +281,9 @@ func (m *Manager) UpsertServer(sc ServerConfig, previousName string) (ServerSnap
 	st := "disabled"
 	if sc.Enabled {
 		st = "connecting"
+	}
+	if sc.Transport == "http" || sc.Transport == "sse" {
+		sc.RawURL = sc.URL
 	}
 	sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
 	m.servers[sc.Name] = &managedServer{
@@ -526,10 +541,14 @@ func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 		oldClient.Close()
 	}
 
+	var roots []string
+	if m.config != nil {
+		roots = m.config.State().AllowedRoots
+	}
 	onUpstreamChange := func() {
 		m.refreshTools(name)
 	}
-	client, tools, err := Connect(context.Background(), cfg, onUpstreamChange)
+	client, tools, err := ConnectWithOAuth(context.Background(), cfg, roots, m.oauth, onUpstreamChange)
 
 	m.mu.Lock()
 	cur, exists := m.servers[name]
@@ -547,7 +566,7 @@ func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 			cur.lastError = err.Error()
 		} else if fromAutoSync && cur.cfg.Source == "claude-sync" && (cfg.Transport == "http" || cfg.Transport == "sse") && isAuthRequiredError(err) && !hasCustomManualCredentials(cur.cfg) {
 			cur.cfg.Enabled = false
-			cur.cfg.AutoPauseHint = fmt.Sprintf("需登录认证，已自动跳过（请先在 Claude Code 执行 /mcp 完成登录，或点击右侧「编辑」配置请求头后开启）— %s", err.Error())
+			cur.cfg.AutoPauseHint = fmt.Sprintf("需登录认证，已自动跳过（可点击右侧「OAuth 授权」一键登录，或点击「编辑」配置请求头后开启）— %s", err.Error())
 			cur.status = "disabled"
 			cur.lastError = cur.cfg.AutoPauseHint
 			_ = m.persistLocked()
@@ -593,6 +612,111 @@ func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 
 	m.notifyChanged()
 	return nil
+}
+
+// StartOAuthFlow initiates a browser OAuth 2.1 + PKCE authorization flow for a named HTTP/SSE upstream MCP server.
+func (m *Manager) StartOAuthFlow(ctx context.Context, name, callbackURI, manualClientID, manualClientSecret string) (authURL string, state string, err error) {
+	if m == nil || m.oauth == nil {
+		return "", "", fmt.Errorf("OAuth 管理器未初始化")
+	}
+	target := strings.TrimSpace(name)
+	m.mu.RLock()
+	var resolvedName string
+	var sc ServerConfig
+	for k, ms := range m.servers {
+		if k == target || strings.EqualFold(k, target) {
+			resolvedName = k
+			sc = ms.cfg
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if resolvedName == "" {
+		return "", "", fmt.Errorf("未找到 MCP 服务：%s", target)
+	}
+	if sc.Transport != "http" && sc.Transport != "sse" {
+		return "", "", fmt.Errorf("MCP 服务 %q 为 stdio 本地进程模式，无需 OAuth 网页授权", resolvedName)
+	}
+	rawURL := sc.EffectiveRawURL()
+	if rawURL == "" {
+		return "", "", fmt.Errorf("MCP 服务 %q 缺少 URL 地址", resolvedName)
+	}
+	return m.oauth.StartAuthFlow(ctx, resolvedName, rawURL, callbackURI, manualClientID, manualClientSecret)
+}
+
+// CompleteOAuthCallback handles the /api/oauth/mcp/callback redirect, restores full authenticated URL, enables and reconnects the server.
+func (m *Manager) CompleteOAuthCallback(ctx context.Context, query url.Values) (string, ServerSnapshot, error) {
+	if m == nil || m.oauth == nil {
+		return "", ServerSnapshot{}, fmt.Errorf("OAuth 管理器未初始化")
+	}
+	serverName, err := m.oauth.CompleteAuthCallback(ctx, query)
+	if err != nil {
+		return serverName, ServerSnapshot{}, err
+	}
+
+	m.mu.Lock()
+	var resolvedName string
+	for k, ms := range m.servers {
+		if k == serverName || strings.EqualFold(k, serverName) {
+			resolvedName = k
+			if ms.cfg.RawURL != "" {
+				ms.cfg.URL = ms.cfg.RawURL
+			}
+			ms.cfg.Enabled = true
+			ms.cfg.AutoPauseHint = ""
+			if len(ms.cfg.Headers) > 0 {
+				for hk := range ms.cfg.Headers {
+					if strings.EqualFold(hk, "Authorization") {
+						delete(ms.cfg.Headers, hk)
+					}
+				}
+				if len(ms.cfg.Headers) == 0 {
+					ms.cfg.Headers = nil
+				}
+			}
+			_ = m.persistLocked()
+			break
+		}
+	}
+	m.mu.Unlock()
+
+	if resolvedName != "" {
+		_ = m.connectOne(resolvedName)
+		return resolvedName, m.SnapshotOne(resolvedName), nil
+	}
+	return serverName, ServerSnapshot{}, nil
+}
+
+// DisconnectOAuth removes stored OAuth tokens for a server and reconnects (or updates) its runtime state.
+func (m *Manager) DisconnectOAuth(ctx context.Context, name string) (ServerSnapshot, error) {
+	if m == nil || m.oauth == nil {
+		return ServerSnapshot{}, fmt.Errorf("OAuth 管理器未初始化")
+	}
+	target := strings.TrimSpace(name)
+	m.mu.RLock()
+	var resolvedName string
+	var sc ServerConfig
+	for k, ms := range m.servers {
+		if k == target || strings.EqualFold(k, target) {
+			resolvedName = k
+			sc = ms.cfg
+			break
+		}
+	}
+	m.mu.RUnlock()
+	if resolvedName == "" {
+		return ServerSnapshot{}, fmt.Errorf("未找到 MCP 服务：%s", target)
+	}
+	_, err := m.oauth.Disconnect(ctx, resolvedName, sc.EffectiveRawURL())
+	if err != nil {
+		return ServerSnapshot{}, err
+	}
+	if sc.Enabled {
+		_ = m.connectOne(resolvedName)
+	} else {
+		m.notifyChanged()
+	}
+	return m.SnapshotOne(resolvedName), nil
 }
 
 // ensureUniquePrefixLocked returns prefix or a disambiguated variant (prefix_2, prefix_3, ...)
@@ -951,6 +1075,10 @@ func (m *Manager) Snapshots() []ServerSnapshot {
 	if m == nil {
 		return nil
 	}
+	var roots []string
+	if m.config != nil {
+		roots = m.config.State().AllowedRoots
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
@@ -964,20 +1092,24 @@ func (m *Manager) Snapshots() []ServerSnapshot {
 
 	out := make([]ServerSnapshot, 0, len(names))
 	for _, name := range names {
-		out = append(out, buildSnapshot(m.servers[name]))
+		out = append(out, buildSnapshot(m.servers[name], m.oauth, roots))
 	}
 	return out
 }
 
 // SnapshotOne returns a snapshot for a single named server.
 func (m *Manager) SnapshotOne(name string) ServerSnapshot {
+	var roots []string
+	if m.config != nil {
+		roots = m.config.State().AllowedRoots
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	ms, ok := m.servers[name]
 	if !ok {
 		return ServerSnapshot{}
 	}
-	return buildSnapshot(ms)
+	return buildSnapshot(ms, m.oauth, roots)
 }
 
 // Summary returns compact counts for the /admin overview badge.
@@ -1008,7 +1140,7 @@ func (m *Manager) Summary() map[string]int {
 	}
 }
 
-func buildSnapshot(ms *managedServer) ServerSnapshot {
+func buildSnapshot(ms *managedServer, oauthMgr *OAuthManager, workspaceRoots []string) ServerSnapshot {
 	disabled := disabledSet(ms.cfg.DisabledTools)
 	tools := make([]ToolSnapshot, 0, len(ms.tools))
 	enabledCount := 0
@@ -1024,11 +1156,16 @@ func buildSnapshot(ms *managedServer) ServerSnapshot {
 			Enabled:      !off,
 		})
 	}
+	var authInfo *ServerAuthInfo
+	if oauthMgr != nil {
+		authInfo = oauthMgr.ComputeServerAuthInfo(ms.cfg, ms.status, ms.lastError, workspaceRoots)
+	}
 	snap := ServerSnapshot{
 		Config:           ms.cfg,
 		Status:           ms.status,
 		LastError:        ms.lastError,
 		StderrTail:       ms.stderrTail,
+		Auth:             authInfo,
 		Tools:            tools,
 		ToolCount:        len(tools),
 		EnabledToolCount: enabledCount,

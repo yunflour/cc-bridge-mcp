@@ -966,7 +966,7 @@ tr:hover td{background:var(--surface-2)}
         </div>
 
         <div class="card">
-          <div class="card-h"><h3>已授权路径</h3><span class="sub tnum" id="rootsCountLabel">0 个目录</span></div>
+          <div class="card-h"><h3>已授权路径</h3><span class="sub"><span class="tnum" id="rootsCountLabel">0 个目录</span> · 勾选可指定默认「主工作目录」（其余目录仍保持免审权限）</span></div>
           <div class="card-b" id="rootsList"></div>
         </div>
       </section>
@@ -2648,12 +2648,23 @@ function renderRoots() {
   }
   document.getElementById('rootsList').innerHTML = roots.map((r, i) => {
     const exists = statusMap[r] !== false;
+    const isPrimary = i === 0;
     const isDrive = /^[A-Za-z]:\\?$/.test(r) || r === '/';
     const icon = isDrive
       ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;color:var(--focus)"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>'
       : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;color:var(--text-3)"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+    const primaryToggle = isPrimary
+      ? '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;flex:none" title="' + esc(t('当前主工作目录（默认终端工作路径与项目规则目录）')) + '">' +
+          '<input type="checkbox" checked onchange="setPrimaryRoot(0)" style="width:15px;height:15px;cursor:pointer;accent-color:var(--ok)" />' +
+          '<span class="tag ok">' + esc(t('主工作目录')) + '</span>' +
+        '</label>'
+      : '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;flex:none" title="' + esc(t('勾选将此路径置顶设为主工作目录')) + '">' +
+          '<input type="checkbox" onchange="setPrimaryRoot(' + i + ')" style="width:15px;height:15px;cursor:pointer" />' +
+          '<span class="tag" style="cursor:pointer">' + esc(t('设为主工作目录')) + '</span>' +
+        '</label>';
     return '<div class="row">' +
       '<div style="min-width:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+        primaryToggle +
         icon +
         '<span class="mono" style="word-break:break-all;font-size:13px">' + esc(r) + '</span>' +
         (isDrive ? '<span class="tag">' + esc(t('磁盘')) + '</span>' : '') +
@@ -3657,6 +3668,30 @@ document.getElementById('dirPickerModal').addEventListener('click', (e) => {
   if (e.target.id === 'dirPickerModal') closeDirPicker();
 });
 
+async function setPrimaryRoot(idx) {
+  const cur = (state.data?.allowedRoots || []).slice();
+  if (idx < 0 || idx >= cur.length) return;
+  if (idx === 0) {
+    renderRoots();
+    toast('当前目录已是主工作目录');
+    return;
+  }
+  const chosen = cur.splice(idx, 1)[0];
+  cur.unshift(chosen);
+  try {
+    await api('/api/ui/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allowedRoots: cur })
+    });
+    await loadAll(false);
+    toast('已设为主工作目录：' + chosen);
+  } catch (err) {
+    await loadAll(false);
+    toast(err.message || '设置主工作目录失败', true);
+  }
+}
+
 async function removeRoot(idx) {
   const cur = (state.data?.allowedRoots || []).slice();
   if (idx < 0 || idx >= cur.length) return;
@@ -4374,6 +4409,25 @@ function renderMcpServers() {
       '</div>';
     }
 
+    const auth = item.auth || null;
+    let authBadgeHtml = '';
+    if (auth && auth.label) {
+      const aSt = auth.status || '';
+      const aCls = (aSt === 'oauth_authorized' || aSt === 'header_configured') ? 'ok'
+        : aSt === 'claude_oauth_active' ? 'rec'
+        : (aSt === 'claude_oauth_expired' || aSt === 'anonymous_limited' || aSt === 'oauth_expired') ? 'warn'
+        : aSt === 'oauth_required' ? 'err' : '';
+      authBadgeHtml = '<span class="tag ' + aCls + '" title="' + esc(auth.detail || '') + '">' + esc(auth.label) + '</span>';
+    }
+
+    let authNoticeHtml = '';
+    if (st === 'connected' && auth && (auth.status === 'claude_oauth_expired' || auth.status === 'anonymous_limited' || auth.status === 'oauth_expired') && auth.detail) {
+      authNoticeHtml = '<div style="margin-top:8px;padding:7px 10px;border-radius:var(--radius-sm);border:1px solid var(--warn-border, rgba(217,119,6,0.35));background:var(--warn-bg, rgba(245,158,11,0.08));color:var(--text-2);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:10px">' +
+        '<span style="flex:1;min-width:0;line-height:1.45">' + esc(auth.detail) + '</span>' +
+        '<button type="button" class="btn sm primary" style="height:24px;padding:0 10px;font-size:11.5px;flex:none" onclick="startMcpOAuth(' + idx + ')">' + esc(t('立即 OAuth 授权')) + '</button>' +
+      '</div>';
+    }
+
     const fullErr = (item.lastError || '') + (item.stderrTail && !String(item.lastError || '').includes(item.stderrTail) ? ('\n' + item.stderrTail) : '');
     let errHtml = '';
     if (st === 'offline') {
@@ -4384,7 +4438,10 @@ function renderMcpServers() {
       const firstLine = fullErr.trim().split(/\r?\n/)[0];
       errHtml = '<div style="margin-top:8px;padding:6px 10px;border-radius:var(--radius-sm);border:1px dashed var(--border);background:var(--bg);color:var(--text-2);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px">' +
         '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0">' + esc(firstLine) + '</span>' +
-        '<button type="button" class="btn sm" style="height:22px;padding:0 8px;font-size:11px;flex:none" onclick="openMcpModal(' + idx + ')">' + esc(t('配置凭据')) + '</button>' +
+        '<div class="btn-group" style="flex:none">' +
+          ((auth && auth.supportsOAuth) ? '<button type="button" class="btn sm primary" style="height:22px;padding:0 8px;font-size:11px" onclick="startMcpOAuth(' + idx + ')">' + esc(t('OAuth 授权')) + '</button>' : '') +
+          '<button type="button" class="btn sm" style="height:22px;padding:0 8px;font-size:11px" onclick="openMcpModal(' + idx + ')">' + esc(t('配置凭据')) + '</button>' +
+        '</div>' +
       '</div>';
     } else if (st === 'error' && fullErr.trim()) {
       const firstLine = fullErr.trim().split(/\r?\n/)[0];
@@ -4393,12 +4450,25 @@ function renderMcpServers() {
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">' +
           '<span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0">' + esc(firstLine) + '</span>' +
           '<div class="btn-group" style="flex:none">' +
+            ((auth && auth.supportsOAuth) ? '<button type="button" class="btn sm primary" style="height:22px;padding:0 8px;font-size:11px" onclick="startMcpOAuth(' + idx + ')">' + esc(t('OAuth 授权')) + '</button>' : '') +
             (isCmdMissing ? '<button type="button" class="btn sm" style="height:22px;padding:0 8px;font-size:11px" onclick="openMcpModal(' + idx + ')">' + esc(t('修改命令')) + '</button>' : '') +
             '<button type="button" class="btn sm" style="height:22px;padding:0 8px;font-size:11px" onclick="toggleMcpErr(' + idx + ')">' + esc(isErrExp ? t('收起') : t('详情')) + '</button>' +
           '</div>' +
         '</div>' +
         (isErrExp ? '<pre class="mono" style="margin:6px 0 0;white-space:pre-wrap;word-break:break-all;max-height:160px;overflow:auto">' + esc(fullErr.trim()) + '</pre>' : '') +
       '</div>';
+    }
+
+    let oauthActionHtml = '';
+    if (auth && auth.supportsOAuth) {
+      if (auth.status === 'oauth_authorized') {
+        oauthActionHtml =
+          '<button type="button" class="btn sm" onclick="startMcpOAuth(' + idx + ')">' + esc(t('重新授权')) + '</button>' +
+          '<button type="button" class="btn sm danger" onclick="disconnectMcpOAuth(' + idx + ')">' + esc(t('断开授权')) + '</button>';
+      } else {
+        const isUrgent = auth.status === 'claude_oauth_expired' || auth.status === 'anonymous_limited' || auth.status === 'oauth_required' || auth.status === 'oauth_expired';
+        oauthActionHtml = '<button type="button" class="btn sm' + (isUrgent ? ' primary' : '') + '" onclick="startMcpOAuth(' + idx + ')">' + esc(t('OAuth 授权')) + '</button>';
+      }
     }
 
     return '<div class="mcp-card st-' + esc(st) + '">' +
@@ -4409,10 +4479,12 @@ function renderMcpServers() {
             '<span class="tag mono">' + esc(cfg.transport || 'stdio') + '</span>' +
             '<span class="tag ' + stClass + '">' + esc(stLabel) + '</span>' +
             (st === 'connected' ? '<span class="tag tnum">' + esc(t('{0}/{1} 工具', item.enabledToolCount || 0, item.toolCount || 0)) + '</span>' : '') +
+            authBadgeHtml +
           '</div>' +
           '<div class="row-desc mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(target) + '">' + esc(target) + '</div>' +
         '</div>' +
         '<div class="btn-group" style="flex:none">' +
+          oauthActionHtml +
           (tools.length > 0 ? '<button type="button" class="btn sm" onclick="toggleMcpExpand(' + idx + ')">' + esc(isExp ? t('收起工具') : t('工具 ({0})', tools.length)) + '</button>' : '') +
           '<button type="button" class="btn sm" onclick="reconnectMcpByIdx(' + idx + ')">' + esc(t('重连')) + '</button>' +
           '<button type="button" class="btn sm" onclick="openMcpModal(' + idx + ')">' + esc(t('编辑')) + '</button>' +
@@ -4420,10 +4492,129 @@ function renderMcpServers() {
           '<button type="button" class="switch" role="switch" aria-checked="' + (cfg.enabled ? 'true' : 'false') + '" onclick="toggleMcpServer(' + idx + ')"></button>' +
         '</div>' +
       '</div>' +
+      authNoticeHtml +
       errHtml +
       toolsHtml +
     '</div>';
   }).join('');
+}
+
+let mcpOAuthWatchTimer = null;
+
+window.addEventListener('message', ev => {
+  const data = ev && ev.data;
+  if (!data || data.type !== 'lmcp_mcp_oauth_done') return;
+  if (mcpOAuthWatchTimer) { clearInterval(mcpOAuthWatchTimer); mcpOAuthWatchTimer = null; }
+  loadMcpServers();
+  if (data.ok) {
+    toast(t('已完成 {0} 的 OAuth 授权并自动重连', data.server || 'MCP'));
+  } else if (data.error) {
+    toast(t('OAuth 授权失败：{0}', data.error), true);
+  }
+});
+
+function watchMcpOAuthCompletion(serverName, prevUpdatedAt, popup) {
+  if (mcpOAuthWatchTimer) { clearInterval(mcpOAuthWatchTimer); mcpOAuthWatchTimer = null; }
+  let ticks = 0;
+  mcpOAuthWatchTimer = setInterval(async () => {
+    ticks++;
+    if (ticks > 90) {
+      clearInterval(mcpOAuthWatchTimer);
+      mcpOAuthWatchTimer = null;
+      return;
+    }
+    try {
+      const res = await api('/api/ui/admin/mcp');
+      if (!res || !Array.isArray(res.servers)) return;
+      mcpState.servers = res.servers;
+      updateMcpNavBadge(res.summary);
+      renderMcpServers();
+      const hit = res.servers.find(s => s.config && s.config.name === serverName);
+      const curAuth = hit && hit.auth;
+      if (curAuth && curAuth.status === 'oauth_authorized' && curAuth.authorizedAt && curAuth.authorizedAt !== prevUpdatedAt) {
+        clearInterval(mcpOAuthWatchTimer);
+        mcpOAuthWatchTimer = null;
+        toast(t('已完成 {0} 的 OAuth 授权并自动重连（加载 {1} 个工具）', serverName, hit.toolCount || 0));
+        return;
+      }
+      if (popup && popup.closed && ticks > 2) {
+        clearInterval(mcpOAuthWatchTimer);
+        mcpOAuthWatchTimer = null;
+      }
+    } catch (_) {}
+  }, 1500);
+}
+
+async function startMcpOAuth(idx, manualClientId) {
+  const item = mcpState.servers[idx];
+  if (!item || !item.config) return;
+  const name = item.config.name;
+  const prevUpdatedAt = (item.auth && item.auth.authorizedAt) || '';
+
+  let popup = null;
+  if (!manualClientId) {
+    popup = window.open('about:blank', 'lmcp_mcp_oauth', 'width=620,height=740,menubar=no,toolbar=no,location=yes');
+    if (popup && popup.document) {
+      try {
+        popup.document.write('<!doctype html><meta charset="utf-8"><title>OAuth 2.1 授权准备中...</title><body style="font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0f172a;color:#e2e8f0"><div style="text-align:center"><div style="font-size:16px;font-weight:600;margin-bottom:8px">正在连接授权服务器 (' + esc(name) + ')...</div><div style="font-size:13px;color:#94a3b8">正在自动发现 OAuth 2.1 端点并注册本机 PKCE 安全回调，请稍候</div></div></body>');
+        popup.document.close();
+      } catch (_) {}
+    }
+  }
+
+  try {
+    const res = await api('/api/ui/admin/mcp/oauth/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, clientId: manualClientId || '' })
+    });
+    if (!res || !res.ok || !res.authUrl) {
+      if (popup && !popup.closed) popup.close();
+      toast((res && res.error) || '发起 OAuth 授权失败', true);
+      return;
+    }
+    if (popup && !popup.closed) {
+      popup.location.href = res.authUrl;
+    } else {
+      popup = window.open(res.authUrl, '_blank');
+    }
+    toast(t('已在浏览器打开 {0} 授权页面，登录完成后将自动回调并重连', name));
+    watchMcpOAuthCompletion(name, prevUpdatedAt, popup);
+  } catch (err) {
+    if (popup && !popup.closed) popup.close();
+    const msg = (err && err.message) || '发起 OAuth 授权失败';
+    if (!manualClientId && /Client ID/i.test(msg)) {
+      const cid = window.prompt(msg + '\n\n请输入该平台分配的 OAuth Client ID：', '');
+      if (cid && cid.trim()) {
+        return startMcpOAuth(idx, cid.trim());
+      }
+      return;
+    }
+    toast(msg, true);
+  }
+}
+
+async function disconnectMcpOAuth(idx) {
+  const item = mcpState.servers[idx];
+  if (!item || !item.config) return;
+  const name = item.config.name;
+  try {
+    const res = await api('/api/ui/admin/mcp/oauth/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    if (res && Array.isArray(res.servers)) {
+      mcpState.servers = res.servers;
+      updateMcpNavBadge(res.summary);
+      renderMcpServers();
+    } else {
+      await loadMcpServers();
+    }
+    toast(t('已断开 {0} 的本机 OAuth 授权', name));
+  } catch (err) {
+    toast(err.message || '断开授权失败', true);
+  }
 }
 
 function toggleMcpErr(idx) {

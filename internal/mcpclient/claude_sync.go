@@ -5,6 +5,7 @@
 package mcpclient
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -179,8 +180,13 @@ func isMalformedEmptyAuthHeader(headerKey, headerVal string) bool {
 // PrepareServerRuntimeConfig expands ${VAR} / ${VAR:-default}, injects Claude settings.json env & .credentials.json mcpOAuth tokens,
 // strips malformed unexpanded Authorization headers, and applies Exa anonymous URL fallback when needed.
 func PrepareServerRuntimeConfig(sc ServerConfig, workspaceRoots []string, extraVars map[string]string) (ServerConfig, []string) {
+	return PrepareServerRuntimeConfigWithOAuth(sc, workspaceRoots, extraVars, nil, true)
+}
+
+// PrepareServerRuntimeConfigWithOAuth prepares runtime server config, optionally injecting live OAuthManager / Claude tokens
+// when injectEphemeralAuth is true, while always preserving cp.RawURL before any anonymous URL sanitization.
+func PrepareServerRuntimeConfigWithOAuth(sc ServerConfig, workspaceRoots []string, extraVars map[string]string, oauthMgr *OAuthManager, injectEphemeralAuth bool) (ServerConfig, []string) {
 	cp := cloneServerConfig(sc)
-	origURL := sc.URL
 	claudeSettings := core.LoadClaudeSettings(workspaceRoots)
 
 	getRaw := func(k string) (string, bool) {
@@ -259,12 +265,20 @@ func PrepareServerRuntimeConfig(sc ServerConfig, workspaceRoots []string, extraV
 		cp.Env = cleanedEnv
 	}
 
-	// Expand URL & Headers
+	// Expand URL, RawURL & Headers
+	if cp.RawURL != "" {
+		cp.RawURL, _ = ExpandClaudeString(cp.RawURL, lookup)
+	}
 	if cp.URL != "" {
 		var urlMiss []string
 		cp.URL, urlMiss = ExpandClaudeString(cp.URL, lookup)
 		addMissing(urlMiss)
+		if cp.RawURL == "" {
+			cp.RawURL = cp.URL
+		}
 	}
+	origURL := cp.EffectiveRawURL()
+
 	if len(cp.Headers) > 0 {
 		cleanedHeaders := make(map[string]string, len(cp.Headers))
 		for hk, hv := range cp.Headers {
@@ -282,41 +296,73 @@ func PrepareServerRuntimeConfig(sc ServerConfig, workspaceRoots []string, extraV
 		}
 	}
 
-	// Inject Claude Code OAuth Bearer token or provider env key for HTTP/SSE servers when no auth header is set
+	// Inject dedicated cc-bridge-mcp OAuth token, Claude Code OAuth Bearer token, or provider env key for HTTP/SSE servers
 	if cp.Transport == "http" || cp.Transport == "sse" || (cp.Transport == "" && cp.URL != "") {
-		if !hasNonEmptyAuthHeader(cp.Headers) {
+		hasOAuthToken := false
+		if oauthMgr != nil {
+			if injectEphemeralAuth {
+				if bearer, err := oauthMgr.GetValidBearer(context.Background(), cp.Name, origURL, false); err == nil && bearer != "" {
+					if origURL != "" {
+						cp.URL = origURL
+					}
+					if cp.Headers == nil {
+						cp.Headers = make(map[string]string)
+					}
+					cp.Headers["Authorization"] = "Bearer " + bearer
+					missingAuthVars = nil
+					hasOAuthToken = true
+				}
+			} else if oauthMgr.HasUsableCredentials(cp.Name, origURL) {
+				if origURL != "" {
+					cp.URL = origURL
+				}
+				missingAuthVars = nil
+				hasOAuthToken = true
+			}
+		}
+
+		if !hasOAuthToken && !hasNonEmptyAuthHeader(cp.Headers) {
 			bearer := core.ResolveClaudeMCPOAuthBearer(cp.Name, origURL)
 			if bearer == "" && cp.URL != origURL {
 				bearer = core.ResolveClaudeMCPOAuthBearer(cp.Name, cp.URL)
 			}
 			if bearer != "" {
-				if cp.Headers == nil {
-					cp.Headers = make(map[string]string)
+				if origURL != "" {
+					cp.URL = origURL
 				}
-				cp.Headers["Authorization"] = "Bearer " + bearer
-				missingAuthVars = nil
-			} else if u, err := url.Parse(cp.URL); err == nil && strings.EqualFold(u.Hostname(), "mcp.exa.ai") {
-				if exaKey, ok := lookup("EXA_API_KEY"); ok && exaKey != "" {
+				if injectEphemeralAuth {
 					if cp.Headers == nil {
 						cp.Headers = make(map[string]string)
 					}
-					cp.Headers["x-api-key"] = exaKey
-					if cleaned, ok := SanitizeExaAnonymousURL(cp.URL); ok {
+					cp.Headers["Authorization"] = "Bearer " + bearer
+				}
+				missingAuthVars = nil
+			} else if u, err := url.Parse(origURL); err == nil && strings.EqualFold(u.Hostname(), "mcp.exa.ai") {
+				if exaKey, ok := lookup("EXA_API_KEY"); ok && exaKey != "" {
+					if injectEphemeralAuth {
+						if cp.Headers == nil {
+							cp.Headers = make(map[string]string)
+						}
+						cp.Headers["x-api-key"] = exaKey
+					}
+					if cleaned, ok := SanitizeExaAnonymousURL(origURL); ok {
 						cp.URL = cleaned
 					}
 					missingAuthVars = nil
 				} else if u.Query().Get("exaApiKey") == "" {
-					if cleaned, ok := SanitizeExaAnonymousURL(cp.URL); ok {
+					if cleaned, ok := SanitizeExaAnonymousURL(origURL); ok {
 						cp.URL = cleaned
 						missingAuthVars = nil
 					}
 				}
-			} else if u, err := url.Parse(cp.URL); err == nil && strings.Contains(strings.ToLower(u.Hostname()), "gitlab") {
+			} else if u, err := url.Parse(origURL); err == nil && strings.Contains(strings.ToLower(u.Hostname()), "gitlab") {
 				if glTok, ok := lookup("GITLAB_PERSONAL_ACCESS_TOKEN"); ok && glTok != "" {
-					if cp.Headers == nil {
-						cp.Headers = make(map[string]string)
+					if injectEphemeralAuth {
+						if cp.Headers == nil {
+							cp.Headers = make(map[string]string)
+						}
+						cp.Headers["Authorization"] = "Bearer " + glTok
 					}
-					cp.Headers["Authorization"] = "Bearer " + glTok
 					missingAuthVars = nil
 				}
 			}
@@ -406,12 +452,17 @@ func ParseClaudeUserJSON(raw []byte, workspaceRoots []string) []ServerConfig {
 	return out
 }
 
-// DiscoverClaudeCodeServers discovers all MCP servers configured across Claude Code's active ecosystem:
+// DiscoverClaudeCodeServers discovers all MCP servers configured across Claude Code's active ecosystem.
+func DiscoverClaudeCodeServers(selfPort int, workspaceRoots []string) []ServerConfig {
+	return DiscoverClaudeCodeServersWithOAuth(selfPort, workspaceRoots, nil, true)
+}
+
+// DiscoverClaudeCodeServersWithOAuth discovers all MCP servers across Claude Code's active ecosystem:
 //  1. <workspace>/.mcp.json (excluding disabledMcpjsonServers)
 //  2. ~/.claude.json (both global mcpServers and matching projects[<workspace>].mcpServers)
 //  3. ~/.claude/settings.json (if mcpServers present)
 //  4. Installed & enabled Claude Code plugins (.mcp.json inside active plugins only, never marketplaces/*)
-func DiscoverClaudeCodeServers(selfPort int, workspaceRoots []string) []ServerConfig {
+func DiscoverClaudeCodeServersWithOAuth(selfPort int, workspaceRoots []string, oauthMgr *OAuthManager, injectEphemeralAuth bool) []ServerConfig {
 	claudeSettings := core.LoadClaudeSettings(workspaceRoots)
 	primaryProj := ""
 	for _, r := range workspaceRoots {
@@ -439,7 +490,7 @@ func DiscoverClaudeCodeServers(selfPort int, workspaceRoots []string) []ServerCo
 			if _, exists := byName[key]; exists {
 				continue
 			}
-			prepared, missingVars := PrepareServerRuntimeConfig(sc, workspaceRoots, extraVars)
+			prepared, missingVars := PrepareServerRuntimeConfigWithOAuth(sc, workspaceRoots, extraVars, oauthMgr, injectEphemeralAuth)
 			prepared.Source = "claude-sync"
 			if err := prepared.Normalize(); err != nil {
 				continue
@@ -573,6 +624,10 @@ func (m *Manager) SyncClaudeCodeServers() int {
 }
 
 func hasCustomManualCredentials(sc ServerConfig) bool {
+	if sc.Source == "claude-sync" {
+		// claude-sync entries do not contain user-typed manual headers unless edited in /admin (which flips Source to "manual")
+		return false
+	}
 	for _, v := range sc.Headers {
 		trimmed := strings.TrimSpace(v)
 		if trimmed != "" && !strings.Contains(trimmed, "${") &&
@@ -593,7 +648,7 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 	var discovered []ServerConfig
 	activeByLower := make(map[string]ServerConfig)
 	if autoSync {
-		discovered = DiscoverClaudeCodeServers(s.Port, s.AllowedRoots)
+		discovered = DiscoverClaudeCodeServersWithOAuth(s.Port, s.AllowedRoots, m.oauth, false)
 		for _, sc := range discovered {
 			activeByLower[strings.ToLower(sc.Name)] = sc
 		}
@@ -656,6 +711,30 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 		if existName, exists := existingByLower[low]; exists {
 			cur := m.servers[existName]
 			if cur.cfg.Source == "manual" {
+				if cur.cfg.RawURL == "" && sc.RawURL != "" {
+					cur.cfg.RawURL = sc.RawURL
+					dirtyPersist = true
+				}
+				continue
+			}
+			if cur.cfg.Source == "claude-sync" {
+				updated := false
+				if sc.RawURL != "" && cur.cfg.RawURL != sc.RawURL {
+					cur.cfg.RawURL = sc.RawURL
+					updated = true
+				}
+				// Strip any legacy ephemeral Authorization header persisted by older builds
+				if len(cur.cfg.Headers) > 0 && len(sc.Headers) == 0 {
+					cur.cfg.Headers = nil
+					updated = true
+				}
+				if cur.cfg.URL != sc.URL && sc.URL != "" {
+					cur.cfg.URL = sc.URL
+					updated = true
+				}
+				if updated {
+					dirtyPersist = true
+				}
 				continue
 			}
 			// Upgrade legacy empty-source entry that matches active Claude Code config

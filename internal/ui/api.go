@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -252,6 +253,29 @@ func (u *Router) Handle(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		WriteAdminConsoleHTML(w, s.ServerName, s.Version, s.UILanguage, lang)
+		return true
+	}
+
+	// Upstream Sub-MCP OAuth 2.1 Browser Callback (validated by single-use 192-bit cryptographic state)
+	if r.Method == http.MethodGet && p == "/api/oauth/mcp/callback" {
+		if u.upstreams == nil {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(renderMCPOAuthCallbackHTML("", 0, fmt.Errorf("上游 MCP 管理器未启用"))))
+			return true
+		}
+		serverName, snap, err := u.upstreams.CompleteOAuthCallback(r.Context(), r.URL.Query())
+		if err == nil && u.onToolsChanged != nil {
+			u.onToolsChanged()
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		_, _ = w.Write([]byte(renderMCPOAuthCallbackHTML(serverName, snap.ToolCount, err)))
 		return true
 	}
 
@@ -1351,6 +1375,62 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"savedAt":  time.Now().Format(time.RFC3339),
 		}, nil)
 
+	case r.Method == http.MethodPost && p == "/api/ui/admin/mcp/oauth/start":
+		var req struct {
+			Name         string `json:"name"`
+			ClientID     string `json:"clientId"`
+			ClientSecret string `json:"clientSecret"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		callbackURI := buildMCPOAuthCallbackURI(r, s)
+		authURL, state, err := u.upstreams.StartOAuthFlow(
+			r.Context(),
+			strings.TrimSpace(req.Name),
+			callbackURI,
+			strings.TrimSpace(req.ClientID),
+			strings.TrimSpace(req.ClientSecret),
+		)
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":            false,
+				"error":         err.Error(),
+				"needsClientId": strings.Contains(err.Error(), "Client ID"),
+			}, nil)
+			return
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"authUrl":     authURL,
+			"state":       state,
+			"callbackUri": callbackURI,
+		}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/mcp/oauth/disconnect":
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := readJSONBody(r, &req); err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		snap, err := u.upstreams.DisconnectOAuth(r.Context(), strings.TrimSpace(req.Name))
+		if err != nil {
+			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
+			return
+		}
+		if u.onToolsChanged != nil {
+			u.onToolsChanged()
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"server":  snap,
+			"servers": u.upstreams.Snapshots(),
+			"summary": u.upstreams.Summary(),
+		}, nil)
+
 	case r.Method == http.MethodGet && p == "/api/ui/admin/browse-dirs":
 		rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
 		drives := core.DetectLocalDrives()
@@ -1507,3 +1587,55 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		core.SendJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "Unknown UI API endpoint: " + p}, nil)
 	}
 }
+
+func buildMCPOAuthCallbackURI(r *http.Request, s core.ConfigState) string {
+	proto := "http"
+	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		proto = "https"
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		host = fmt.Sprintf("127.0.0.1:%d", s.Port)
+	}
+	basePath := core.RequestBasePath(r)
+	return proto + "://" + host + basePath + "/api/oauth/mcp/callback"
+}
+
+func renderMCPOAuthCallbackHTML(serverName string, toolCount int, err error) string {
+	safeName := html.EscapeString(serverName)
+	if safeName == "" {
+		safeName = "MCP"
+	}
+	payload := map[string]any{
+		"type":   "lmcp_mcp_oauth_done",
+		"ok":     err == nil,
+		"server": serverName,
+	}
+	if err != nil {
+		payload["error"] = err.Error()
+	}
+	jsBytes, _ := json.Marshal(payload)
+
+	if err != nil {
+		safeErr := html.EscapeString(err.Error())
+		return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OAuth 授权失败</title></head>` +
+			`<body style="font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box">` +
+			`<div style="max-width:460px;width:100%;background:#1e293b;border:1px solid rgba(239,68,68,0.4);border-radius:12px;padding:28px;text-align:center;box-shadow:0 12px 32px rgba(0,0,0,0.35)">` +
+			`<div style="font-size:36px;margin-bottom:12px">⚠️</div>` +
+			`<h2 style="margin:0 0 10px;font-size:18px;color:#fca5a5">` + safeName + ` OAuth 授权未完成</h2>` +
+			`<p style="margin:0 0 20px;font-size:13.5px;color:#cbd5e1;line-height:1.55;word-break:break-word">` + safeErr + `</p>` +
+			`<button onclick="window.close()" style="background:#334155;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:8px 18px;font-size:13.5px;cursor:pointer">关闭窗口返回管理台</button>` +
+			`</div><script>try{if(window.opener){window.opener.postMessage(` + string(jsBytes) + `,'*');}}catch(_){}</script></body></html>`
+	}
+
+	return fmt.Sprintf(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>OAuth 授权成功</title></head>`+
+		`<body style="font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;box-sizing:border-box">`+
+		`<div style="max-width:460px;width:100%%;background:#1e293b;border:1px solid rgba(34,197,94,0.4);border-radius:12px;padding:28px;text-align:center;box-shadow:0 12px 32px rgba(0,0,0,0.35)">`+
+		`<div style="font-size:36px;margin-bottom:12px">✅</div>`+
+		`<h2 style="margin:0 0 10px;font-size:18px;color:#86efac">%s OAuth 授权成功</h2>`+
+		`<p style="margin:0 0 20px;font-size:13.5px;color:#cbd5e1;line-height:1.55">已自动重连并同步 <strong>%d</strong> 个工具，独立凭证已安全持久保存，后续将自动静默刷新续期。</p>`+
+		`<button onclick="window.close()" style="background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 18px;font-size:13.5px;cursor:pointer">关闭窗口返回管理台</button>`+
+		`</div><script>try{if(window.opener){window.opener.postMessage(%s,'*');}}catch(_){}setTimeout(function(){try{window.close();}catch(_){}},1200);</script></body></html>`,
+		safeName, toolCount, string(jsBytes))
+}
+

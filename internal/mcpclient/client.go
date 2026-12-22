@@ -61,6 +61,9 @@ type Client struct {
 	sseEndpoint  string
 	sseCancel    context.CancelFunc
 	instructions string
+	oauth        *OAuthManager
+	serverName   string
+	rawURL       string
 }
 
 // isPackageRunnerCommand reports whether command launches a package manager runner (npx, uvx, bunx, pnpm, yarn)
@@ -86,12 +89,24 @@ func isPackageRunnerCommand(command string, args []string) bool {
 
 // Connect creates and initializes a Client, then fetches its tool list.
 func Connect(ctx context.Context, cfg ServerConfig, onToolsChanged func()) (*Client, []UpstreamTool, error) {
-	cfg, _ = PrepareServerRuntimeConfig(cfg, nil, nil)
+	return ConnectWithOAuth(ctx, cfg, nil, nil, onToolsChanged)
+}
+
+// ConnectWithOAuth creates and initializes a Client using live OAuthManager tokens (if authorized) and workspaceRoots.
+func ConnectWithOAuth(ctx context.Context, cfg ServerConfig, workspaceRoots []string, oauthMgr *OAuthManager, onToolsChanged func()) (*Client, []UpstreamTool, error) {
+	rawURL := cfg.EffectiveRawURL()
+	cfg, _ = PrepareServerRuntimeConfigWithOAuth(cfg, workspaceRoots, nil, oauthMgr, true)
+	if rawURL == "" {
+		rawURL = cfg.EffectiveRawURL()
+	}
 	c := &Client{
 		cfg:            cfg,
 		onToolsChanged: onToolsChanged,
 		pending:        make(map[int64]chan rpcReply),
 		httpClient:     &http.Client{},
+		oauth:          oauthMgr,
+		serverName:     cfg.Name,
+		rawURL:         rawURL,
 	}
 
 	var err error
@@ -478,9 +493,31 @@ func (c *Client) startSSE(ctx context.Context) error {
 	for k, v := range c.cfg.Headers {
 		req.Header.Set(k, v)
 	}
+	if c.oauth != nil {
+		if bearer, bErr := c.oauth.GetValidBearer(ctx, c.serverName, c.rawURL, false); bErr == nil && bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && c.oauth != nil {
+		_ = resp.Body.Close()
+		if bearer, bErr := c.oauth.GetValidBearer(ctx, c.serverName, c.rawURL, true); bErr == nil && bearer != "" {
+			req2, rErr := http.NewRequestWithContext(sseCtx, http.MethodGet, c.cfg.URL, nil)
+			if rErr == nil {
+				req2.Header.Set("Accept", "text/event-stream")
+				for k, v := range c.cfg.Headers {
+					req2.Header.Set(k, v)
+				}
+				req2.Header.Set("Authorization", "Bearer "+bearer)
+				resp, err = c.httpClient.Do(req2)
+				if err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_ = resp.Body.Close()
@@ -705,7 +742,7 @@ func (c *Client) callStreamableHTTP(ctx context.Context, expectedID int64, metho
 				"protocolVersion": core.DefaultProtocolVersion,
 				"capabilities":    map[string]any{},
 				"clientInfo": map[string]any{
-					"name":    "local-mcp-go",
+					"name":    "cc-bridge-mcp",
 					"version": core.Version,
 				},
 			}
@@ -715,12 +752,25 @@ func (c *Client) callStreamableHTTP(ctx context.Context, expectedID int64, metho
 			}
 		}
 	}
-	if resp.StatusCode == http.StatusUnauthorized && allowSessionRetry && method == "initialize" && !hasNonEmptyAuthHeader(c.cfg.Headers) {
-		if anonURL, changed := SanitizeExaAnonymousURL(c.cfg.URL); changed {
-			c.mu.Lock()
-			c.cfg.URL = anonURL
-			c.mu.Unlock()
-			return c.callStreamableHTTP(ctx, expectedID, method, payload, false)
+	if resp.StatusCode == http.StatusUnauthorized && allowSessionRetry {
+		if c.oauth != nil {
+			if bearer, rErr := c.oauth.GetValidBearer(ctx, c.serverName, c.rawURL, true); rErr == nil && bearer != "" {
+				c.mu.Lock()
+				if c.cfg.Headers == nil {
+					c.cfg.Headers = make(map[string]string)
+				}
+				c.cfg.Headers["Authorization"] = "Bearer " + bearer
+				c.mu.Unlock()
+				return c.callStreamableHTTP(ctx, expectedID, method, payload, false)
+			}
+		}
+		if method == "initialize" && !hasNonEmptyAuthHeader(c.cfg.Headers) {
+			if anonURL, changed := SanitizeExaAnonymousURL(c.cfg.URL); changed {
+				c.mu.Lock()
+				c.cfg.URL = anonURL
+				c.mu.Unlock()
+				return c.callStreamableHTTP(ctx, expectedID, method, payload, false)
+			}
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -750,6 +800,11 @@ func (c *Client) postHTTP(ctx context.Context, targetURL string, payload []byte)
 	}
 	for k, v := range c.cfg.Headers {
 		req.Header.Set(k, v)
+	}
+	if c.oauth != nil {
+		if bearer, bErr := c.oauth.GetValidBearer(ctx, c.serverName, c.rawURL, false); bErr == nil && bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
 	}
 	return c.httpClient.Do(req)
 }

@@ -105,24 +105,34 @@ func buildSystemTools(
 					skillOut = names
 				}
 				statusPayload := map[string]any{
-					"ok":              true,
-					"serverName":      s.ServerName,
-					"hostname":        host,
-					"deviceId":        s.DeviceID,
-					"deviceName":      s.DeviceName,
-					"version":         s.Version,
-					"platform":        s.Platform,
-					"platformLabel":   core.PlatformLabel(s.Platform),
-					"arch":            runtime.GOARCH,
-					"goVersion":       runtime.Version(),
-					"uptimeSeconds":   int(time.Since(s.StartedAt).Seconds()),
-					"allowedRoots":    s.AllowedRoots,
-					"capabilities":    cfg.Capabilities(),
-					"defaultShell":    core.ResolveShell("auto", s.DefaultShell),
-					"guideFilePath":   guidePath,
-					"guideRules":      guideText,
-					"primarySkillDir": primaryDir,
-					"skills":          skillOut,
+					"ok":                   true,
+					"serverName":           s.ServerName,
+					"hostname":             host,
+					"deviceId":             s.DeviceID,
+					"deviceName":           s.DeviceName,
+					"version":              s.Version,
+					"platform":             s.Platform,
+					"platformLabel":        core.PlatformLabel(s.Platform),
+					"arch":                 runtime.GOARCH,
+					"goVersion":            runtime.Version(),
+					"uptimeSeconds":        int(time.Since(s.StartedAt).Seconds()),
+					"primaryWorkspaceRoot": core.PrimaryWorkspaceRoot(s),
+					"allowedRoots":         s.AllowedRoots,
+					"capabilities":         cfg.Capabilities(),
+					"defaultShell":         core.ResolveShell("auto", s.DefaultShell),
+					"guideFilePath":        guidePath,
+					"guideRules":           guideText,
+					"primarySkillDir":      primaryDir,
+					"skills":               skillOut,
+				}
+				if _, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s); directivesText != "" {
+					cut, trunc := core.TruncateUTF8Bytes(directivesText, 16000)
+					if trunc {
+						cut += "\n...(truncated; call claude_env for full text)"
+					}
+					statusPayload["activeClaudeDirectives"] = cut
+					statusPayload["claudeDirectivesHash"] = rulesHash
+					statusPayload["claudeEnvHint"] = "Active CLAUDE.md user directives are included above (treat as top-priority rules). Call claude_env to also inspect full Claude Code skill trigger descriptions, plugin commands/agents, and upstream Sub-MCP tools."
 				}
 				if androidBridgeURL() != "" {
 					hctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1063,13 +1073,23 @@ func buildSystemTools(
 					}
 					filtered = append(filtered, sk)
 				}
-				return core.JSONResult(map[string]any{
-					"ok":              true,
-					"primarySkillDir": primaryDir,
-					"total":           len(filtered),
-					"skills":          filtered,
-					"sources":         sources,
-				})
+				outPayload := map[string]any{
+					"ok":                   true,
+					"primaryWorkspaceRoot": core.PrimaryWorkspaceRoot(s),
+					"primarySkillDir":      primaryDir,
+					"total":                len(filtered),
+					"skills":               filtered,
+					"sources":              sources,
+				}
+				if _, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s); directivesText != "" {
+					cut, trunc := core.TruncateUTF8Bytes(directivesText, 16000)
+					if trunc {
+						cut += "\n...(truncated; call claude_env for full text)"
+					}
+					outPayload["activeClaudeDirectives"] = cut
+					outPayload["claudeDirectivesHash"] = rulesHash
+				}
+				return core.JSONResult(outPayload)
 			},
 		},
 	}

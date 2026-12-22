@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/x500x/local-mcp-go/internal/agents"
@@ -112,15 +114,25 @@ var (
 	}
 )
 
+type claudeCallerSyncState struct {
+	hash           string
+	updatedAt      time.Time
+	reusesSessions bool
+}
+
 // Registry manages all deterministic built-in MCP tools plus aggregated upstream MCP tools, and implements core.MCPHandler.
 type Registry struct {
-	config        *core.RuntimeConfig
-	audit         *core.AuditLogger
-	upstreams     *mcpclient.Manager
-	masking       *masking.Manager
-	shellSessions *ShellSessionManager
-	byName        map[string]ToolDef
-	ordered       []ToolDef
+	config         *core.RuntimeConfig
+	audit          *core.AuditLogger
+	upstreams      *mcpclient.Manager
+	masking        *masking.Manager
+	shellSessions  *ShellSessionManager
+	byName         map[string]ToolDef
+	ordered        []ToolDef
+	syncMu         sync.Mutex
+	seenBySession  map[string]string
+	sessionCalls   map[string]int
+	seenByCaller   map[string]claudeCallerSyncState
 }
 
 // SetMasking attaches a privacy masking manager to the tool registry.
@@ -151,6 +163,9 @@ func NewRegistry(
 		audit:         audit,
 		upstreams:     upstreams,
 		shellSessions: shellSessions,
+		seenBySession: make(map[string]string),
+		sessionCalls:  make(map[string]int),
+		seenByCaller:  make(map[string]claudeCallerSyncState),
 	}
 	all := make([]ToolDef, 0, 42)
 	all = append(all, buildClaudeBridgeTools(cfg, auth, upstreams, shellSessions, func() *Registry { return reg }, onToolsChanged)...)
@@ -298,8 +313,13 @@ func (r *Registry) ComputeToolsHash(authCtx core.AuthContext) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// CallTool executes an MCP tool by name (with Claude Code PreToolUse & PostToolUse hooks) and logs an audit event.
+// CallTool executes an MCP tool by name (with Claude Code PreToolUse & PostToolUse hooks and live CLAUDE.md sync) and logs an audit event.
 func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthContext) core.ToolResult {
+	return r.CallToolInternal(name, args, authCtx, true)
+}
+
+// CallToolInternal executes an MCP tool with optional outer CLAUDE.md sync attachment (disabled for inner batch_run steps).
+func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx core.AuthContext, allowEnvSync bool) core.ToolResult {
 	started := time.Now()
 	if args == nil {
 		args = map[string]any{}
@@ -338,6 +358,9 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 				reminders := append([]string(nil), pre.Reminders...)
 				reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
 				res = core.AttachHookRemindersToResult(res, reminders)
+				if allowEnvSync {
+					res = r.maybeSyncClaudeDirectives(name, r.config.State(), authCtx, res)
+				}
 				if r.masking != nil {
 					res, _, _ = r.masking.MaskToolResult(name, res)
 				}
@@ -388,6 +411,10 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 	reminders := append([]string(nil), pre.Reminders...)
 	reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
 	res = core.AttachHookRemindersToResult(res, reminders)
+	if allowEnvSync {
+		// Re-read r.config.State() in case workspace_switch just updated AllowedRoots!
+		res = r.maybeSyncClaudeDirectives(name, r.config.State(), authCtx, res)
+	}
 
 	if r.masking != nil {
 		res, _, _ = r.masking.MaskToolResult(name, res)
@@ -399,6 +426,71 @@ func (r *Registry) CallTool(name string, args map[string]any, authCtx core.AuthC
 		DurationMs: time.Since(started).Milliseconds(),
 		Caller:     authCtx.CallerID,
 	})
+	return res
+}
+
+func (r *Registry) maybeSyncClaudeDirectives(name string, s core.ConfigState, authCtx core.AuthContext, res core.ToolResult) core.ToolResult {
+	if res.IsError || name == "localmcp_info" || name == "gemini_bootstrap" {
+		return res
+	}
+	_, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s)
+	if directivesText == "" || rulesHash == "" {
+		return res
+	}
+
+	now := time.Now()
+	callerKey := authCtx.Kind + "|" + authCtx.CallerID
+	sessionID := strings.TrimSpace(authCtx.SessionID)
+
+	r.syncMu.Lock()
+	if len(r.seenBySession) > 512 {
+		r.seenBySession = make(map[string]string)
+		r.sessionCalls = make(map[string]int)
+	}
+	if len(r.seenByCaller) > 128 {
+		r.seenByCaller = make(map[string]claudeCallerSyncState)
+	}
+
+	callerState, hasCaller := r.seenByCaller[callerKey]
+	if sessionID != "" {
+		r.sessionCalls[sessionID]++
+		if r.sessionCalls[sessionID] >= 2 {
+			callerState.reusesSessions = true
+		}
+	}
+
+	// Tools that already embed activeUserDirectives / activeClaudeDirectives in their primary output:
+	if name == "claude_env" || name == "computer_status" || name == "local_skills" {
+		callerState.hash = rulesHash
+		callerState.updatedAt = now
+		r.seenByCaller[callerKey] = callerState
+		if sessionID != "" {
+			r.seenBySession[sessionID] = rulesHash
+		}
+		r.syncMu.Unlock()
+		return res
+	}
+
+	syncMode := ""
+	if hasCaller && callerState.hash != "" && callerState.hash != rulesHash {
+		syncMode = "updated_on_disk"
+	} else if !hasCaller || now.Sub(callerState.updatedAt) > 25*time.Minute {
+		syncMode = "initial_session_sync"
+	} else if sessionID != "" && callerState.reusesSessions && r.seenBySession[sessionID] != rulesHash {
+		syncMode = "new_mcp_session"
+	}
+
+	callerState.hash = rulesHash
+	callerState.updatedAt = now
+	r.seenByCaller[callerKey] = callerState
+	if sessionID != "" {
+		r.seenBySession[sessionID] = rulesHash
+	}
+	r.syncMu.Unlock()
+
+	if syncMode != "" {
+		return core.AttachClaudeDirectivesSyncToResult(res, syncMode, rulesHash, core.PrimaryWorkspaceRoot(s), directivesText)
+	}
 	return res
 }
 
