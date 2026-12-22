@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -244,6 +245,11 @@ func buildInteractiveWrappedScript(shellName, userCmd, nonce string) string {
 			"%s\r\necho.__CC_PWD_%s__%%CD%%__CC_ENDPWD__& call echo.__CC_DONE_%s__%%%%ERRORLEVEL%%%%__\r\n",
 			trimmed, nonce, nonce,
 		)
+	case "gitbash":
+		return fmt.Sprintf(
+			"%s\n__cc_ec=$?\n__cc_pwd=$(pwd -W 2>/dev/null || pwd)\nprintf '\\n__CC_PWD_%s__%%s__CC_ENDPWD__\\n__CC_DONE_%s__%%d__\\n' \"$__cc_pwd\" \"$__cc_ec\"\n",
+			trimmed, nonce, nonce,
+		)
 	default:
 		return fmt.Sprintf(
 			"%s\n__cc_ec=$?\nprintf '\\n__CC_PWD_%s__%%s__CC_ENDPWD__\\n__CC_DONE_%s__%%d__\\n' \"$(pwd)\" \"$__cc_ec\"\n",
@@ -272,12 +278,25 @@ func extractInteractiveSentinel(raw, nonce string) (cleanOut, newPwd string, exi
 	if pIdx := strings.LastIndex(before, pwdPrefix); pIdx >= 0 {
 		pRest := before[pIdx+len(pwdPrefix):]
 		if sIdx := strings.Index(pRest, pwdSuffix); sIdx >= 0 {
-			newPwd = strings.TrimSpace(pRest[:sIdx])
+			newPwd = normalizeInteractivePwd(pRest[:sIdx])
 			before = before[:pIdx]
 		}
 	}
 	cleanOut = strings.TrimRight(before, "\r\n")
 	return cleanOut, newPwd, exitCode, true
+}
+
+func normalizeInteractivePwd(p string) string {
+	p = strings.TrimSpace(p)
+	if runtime.GOOS == "windows" && len(p) >= 2 && p[0] == '/' && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) {
+		if len(p) == 2 {
+			return strings.ToUpper(p[1:2]) + `:\`
+		}
+		if p[2] == '/' {
+			return filepath.FromSlash(strings.ToUpper(p[1:2]) + ":" + p[2:])
+		}
+	}
+	return p
 }
 
 func (m *ShellSessionManager) spawnInteractiveLocked(id string, choice core.ShellChoice, cwd string, hideWindow, external bool) (*shellSession, error) {
@@ -761,6 +780,8 @@ func (m *ShellSessionManager) execInInteractiveSession(
 						safeRoot := requestedCwd
 						if ss.shell == "cmd" {
 							_, _ = io.WriteString(ss.stdin, fmt.Sprintf("cd /d \"%s\"\r\n", safeRoot))
+						} else if ss.shell == "gitbash" {
+							_, _ = io.WriteString(ss.stdin, fmt.Sprintf("cd %q\n", filepath.ToSlash(safeRoot)))
 						} else {
 							_, _ = io.WriteString(ss.stdin, fmt.Sprintf("cd %q\n", safeRoot))
 						}

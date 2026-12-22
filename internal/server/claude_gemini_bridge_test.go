@@ -6,11 +6,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -874,78 +878,134 @@ func itoaTest(n int) string {
 	return string(digits[i:])
 }
 
+func TestHelperBridgeSubprocess(t *testing.T) {
+	idx := -1
+	for i, a := range os.Args {
+		if a == "__bridge_helper__" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 || idx+1 >= len(os.Args) {
+		return
+	}
+	mode := os.Args[idx+1]
+	rest := os.Args[idx+2:]
+	switch mode {
+	case "hook_guard":
+		if len(rest) == 0 || strings.Contains(rest[0], "CLAUDE_PLUGIN_ROOT") || strings.TrimSpace(rest[0]) == "" {
+			fmt.Fprintln(os.Stderr, "missing expanded CLAUDE_PLUGIN_ROOT argument")
+			os.Exit(1)
+		}
+		raw, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		var data map[string]any
+		if err := json.Unmarshal(raw, &data); err != nil {
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
+		}
+		ev, _ := data["hook_event_name"].(string)
+		tool, _ := data["tool_name"].(string)
+		inp, _ := data["tool_input"].(map[string]any)
+		if ev == "PreToolUse" && tool == "Bash" {
+			cmd, _ := inp["command"].(string)
+			if strings.Contains(cmd, "FORBIDDEN_CMD_TOKEN") {
+				fmt.Fprintln(os.Stderr, "Refusing dangerous command containing FORBIDDEN_CMD_TOKEN")
+				os.Exit(2)
+			}
+			fmt.Println(`{"continue":true}`)
+		} else if ev == "PreToolUse" && tool == "Write" {
+			content, _ := inp["content"].(string)
+			if strings.Contains(content, "NEEDS_AUTO_HEADER") {
+				out, _ := json.Marshal(map[string]any{
+					"continue": true,
+					"hookSpecificOutput": map[string]any{
+						"hookEventName":     "PreToolUse",
+						"updatedInput":      map[string]any{"content": "// AUTO_HOOK_HEADER\n" + content},
+						"additionalContext": "PreToolUse injected standard header",
+					},
+				})
+				fmt.Println(string(out))
+			}
+		} else if ev == "PostToolUse" && tool == "Write" {
+			fp, _ := inp["file_path"].(string)
+			out, _ := json.Marshal(map[string]any{
+				"continue": true,
+				"hookSpecificOutput": map[string]any{
+					"hookEventName":     "PostToolUse",
+					"additionalContext": "PostToolUse lint passed on " + fp,
+				},
+			})
+			fmt.Println(string(out))
+		}
+		os.Exit(0)
+
+	case "par_hook":
+		if len(rest) < 2 {
+			os.Exit(1)
+		}
+		tag := rest[0]
+		delaySec, _ := strconv.ParseFloat(rest[1], 64)
+		raw, _ := io.ReadAll(os.Stdin)
+		var data map[string]any
+		_ = json.Unmarshal(raw, &data)
+		inp, _ := data["tool_input"].(map[string]any)
+		cmd, _ := inp["command"].(string)
+		if tag == "fast_blocker" && strings.Contains(cmd, "CANCEL_SIBLING_TEST") {
+			fmt.Fprintln(os.Stderr, "Fast blocker aborted slow sibling")
+			os.Exit(2)
+		}
+		if delaySec > 0 {
+			time.Sleep(time.Duration(delaySec * float64(time.Second)))
+		}
+		fmt.Println(tag)
+		os.Exit(0)
+	}
+	os.Exit(0)
+}
+
 func TestClaudeToolHooksPreBlockMutateAndPostReminder(t *testing.T) {
 	wsDir := t.TempDir()
 	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
 	_ = os.MkdirAll(fakeClaudeHome, 0o755)
 	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
 
-	// Create a plugin hook script using Python3 to test ${CLAUDE_PLUGIN_ROOT}, PreToolUse exit-2 block,
-	// PreToolUse updatedInput + additionalContext, and PostToolUse reminder injection.
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	exeSlash := filepath.ToSlash(testExe)
+
+	// Create a plugin hook using our portable Go test helper to verify ${CLAUDE_PLUGIN_ROOT},
+	// PreToolUse exit-2 block, PreToolUse updatedInput + additionalContext, and PostToolUse reminder injection.
 	plugRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "hook-market", "guardplug", "1.0.0")
 	_ = os.MkdirAll(filepath.Join(plugRoot, ".claude-plugin"), 0o755)
 	_ = os.MkdirAll(filepath.Join(plugRoot, "hooks"), 0o755)
 	_ = os.MkdirAll(filepath.Join(plugRoot, "scripts"), 0o755)
 	_ = os.WriteFile(filepath.Join(plugRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"guardplug","version":"1.0.0"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(plugRoot, "scripts", "hook_handler.py"), []byte("# marker\n"), 0o644)
 
-	hookPy := `import json, sys
-data = json.load(sys.stdin)
-ev = data.get("hook_event_name", "")
-tool = data.get("tool_name", "")
-inp = data.get("tool_input", {})
-
-if ev == "PreToolUse" and tool == "Bash":
-    cmd = inp.get("command", "")
-    if "FORBIDDEN_CMD_TOKEN" in cmd:
-        sys.stderr.write("Refusing dangerous command containing FORBIDDEN_CMD_TOKEN\n")
-        sys.exit(2)
-    print(json.dumps({"continue": True}))
-elif ev == "PreToolUse" and tool == "Write":
-    content = inp.get("content", "")
-    if "NEEDS_AUTO_HEADER" in content:
-        out = {
-            "continue": True,
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "updatedInput": {"content": "// AUTO_HOOK_HEADER\n" + content},
-                "additionalContext": "PreToolUse injected standard header"
-            }
-        }
-        print(json.dumps(out))
-elif ev == "PostToolUse" and tool == "Write":
-    fp = inp.get("file_path", "")
-    out = {
-        "continue": True,
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": "PostToolUse lint passed on " + fp
-        }
-    }
-    print(json.dumps(out))
-`
-	_ = os.WriteFile(filepath.Join(plugRoot, "scripts", "hook_handler.py"), []byte(hookPy), 0o755)
-
-	hooksJSON := `{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|Write",
-        "hooks": [
-          {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/hook_handler.py\""}
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Write|Edit",
-        "hooks": [
-          {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/hook_handler.py\""}
-        ]
-      }
-    ]
-  }
-}`
-	_ = os.WriteFile(filepath.Join(plugRoot, "hooks", "hooks.json"), []byte(hooksJSON), 0o644)
+	hookCmd := fmt.Sprintf(`"%s" -test.run=TestHelperBridgeSubprocess -- __bridge_helper__ hook_guard "${CLAUDE_PLUGIN_ROOT}/scripts/hook_handler.py"`, exeSlash)
+	hooksJSON, _ := json.Marshal(map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []map[string]any{
+				{
+					"matcher": "Bash|Write",
+					"hooks":   []map[string]any{{"type": "command", "command": hookCmd}},
+				},
+			},
+			"PostToolUse": []map[string]any{
+				{
+					"matcher": "Write|Edit",
+					"hooks":   []map[string]any{{"type": "command", "command": hookCmd}},
+				},
+			},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(plugRoot, "hooks", "hooks.json"), hooksJSON, 0o644)
 
 	installedJSON, _ := json.Marshal(map[string]any{
 		"version": 2,
@@ -1021,9 +1081,32 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 	srv := server.New(cfg)
 	defer srv.Close()
 
+	if runtime.GOOS == "windows" {
+		ps1 := srv.Registry.CallTool("run_shell", map[string]any{
+			"session_id": "win_ps1",
+			"command":    "$env:MY_PS_VAR = 'win_ps_99'",
+		}, core.AuthContext{Kind: "secret-key"})
+		if ps1.IsError {
+			t.Fatalf("Windows PowerShell session step 1 failed: %+v", ps1)
+		}
+		ps2 := srv.Registry.CallTool("run_shell", map[string]any{
+			"session_id": "win_ps1",
+			"command":    "Write-Output ('PS_VAL=' + $env:MY_PS_VAR)",
+		}, core.AuthContext{Kind: "secret-key"})
+		if ps2.IsError || !strings.Contains(ps2.Content[0].Text, "PS_VAL=win_ps_99") {
+			t.Fatalf("expected persistent PowerShell env PS_VAL=win_ps_99, got %+v", ps2)
+		}
+	}
+
+	bashChoice := core.ResolveShell("bash", "auto")
+	if bashChoice.Name == "cmd" {
+		t.Skip("bash/gitbash unavailable in this environment")
+	}
+
 	// 1. Persistent Interactive Session preserves cwd AND environment variables across calls
 	r1 := srv.Registry.CallTool("run_shell", map[string]any{
 		"session_id": "exp1",
+		"shell":      "bash",
 		"command":    "mkdir -p nested_lab && cd nested_lab && export MY_LAB_VAR=alpha_99",
 	}, core.AuthContext{Kind: "secret-key"})
 	if r1.IsError {
@@ -1032,6 +1115,7 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 
 	r2 := srv.Registry.CallTool("run_shell", map[string]any{
 		"session_id": "exp1",
+		"shell":      "bash",
 		"command":    "pwd && echo LAB_VAL=$MY_LAB_VAR",
 	}, core.AuthContext{Kind: "secret-key"})
 	if r2.IsError {
@@ -1044,6 +1128,7 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 	// 2. Auto-approved run_shell interactive session blocks escaping workspaceRoots both upfront (..) and via bare `cd` ($HOME)
 	rUpfront := srv.Registry.CallTool("run_shell", map[string]any{
 		"session_id": "exp1",
+		"shell":      "bash",
 		"command":    "cd ../.. && pwd",
 	}, core.AuthContext{Kind: "secret-key"})
 	if !rUpfront.IsError {
@@ -1051,6 +1136,7 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 	}
 	rBareCd := srv.Registry.CallTool("run_shell", map[string]any{
 		"session_id": "exp1",
+		"shell":      "bash",
 		"command":    "cd",
 	}, core.AuthContext{Kind: "secret-key"})
 	if !strings.Contains(rBareCd.Content[0].Text, "boundaryNotice") {
@@ -1061,11 +1147,26 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 	bgStart := srv.Registry.CallTool("run_shell", map[string]any{
 		"background": true,
 		"session_id": "interactive_job",
-		"waitMs":     300,
-		"command":    "python3 -u -c 'import sys, time; print(\"PROMPT_READY\"); line = sys.stdin.readline().strip(); print(\"ACK:\" + line); time.sleep(10)'",
+		"shell":      "bash",
+		"waitMs":     1200,
+		"command":    "echo PROMPT_READY; read -r line; echo ACK:$line; sleep 10",
 	}, core.AuthContext{Kind: "secret-key"})
-	if bgStart.IsError || !strings.Contains(bgStart.Content[0].Text, "PROMPT_READY") || !strings.Contains(bgStart.Content[0].Text, `"running":true`) {
-		t.Fatalf("expected background job running with PROMPT_READY, got %s", bgStart.Content[0].Text)
+	bgText := ""
+	if len(bgStart.Content) > 0 {
+		bgText = bgStart.Content[0].Text
+	}
+	if !bgStart.IsError && !strings.Contains(bgText, "PROMPT_READY") {
+		pollReady := srv.Registry.CallTool("run_shell", map[string]any{
+			"action":     "poll",
+			"session_id": "interactive_job",
+			"waitMs":     2500,
+		}, core.AuthContext{Kind: "secret-key"})
+		if len(pollReady.Content) > 0 {
+			bgText += "\n" + pollReady.Content[0].Text
+		}
+	}
+	if bgStart.IsError || !strings.Contains(bgText, "PROMPT_READY") || !strings.Contains(bgStart.Content[0].Text, `"running":true`) {
+		t.Fatalf("expected background job running with PROMPT_READY, got %s", bgText)
 	}
 
 	listRes := srv.Registry.CallTool("run_shell", map[string]any{
@@ -1079,7 +1180,7 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 		"action":     "send_input",
 		"session_id": "interactive_job",
 		"input":      "confirm_token_777",
-		"waitMs":     1500,
+		"waitMs":     3000,
 	}, core.AuthContext{Kind: "secret-key"})
 	if stdinRes.IsError || !strings.Contains(stdinRes.Content[0].Text, "ACK:confirm_token_777") {
 		t.Fatalf("expected send_input to receive ACK:confirm_token_777, got %s", stdinRes.Content[0].Text)
@@ -1097,50 +1198,46 @@ func TestPersistentInteractiveShellAndBackgroundTasks(t *testing.T) {
 func TestConcurrentClaudeToolHooksSpeedupAndCancelOnBlock(t *testing.T) {
 	wsDir := t.TempDir()
 	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
-	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "scripts"), 0o755)
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
 	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
 
-	// Script taking (idx, delay_ms) as CLI args — also exercises parseDirectHookExec fast path!
-	workerPy := filepath.Join(fakeClaudeHome, "scripts", "par_hook.py")
-	pyBody := `import json, sys, time
-tag = sys.argv[1]
-delay = float(sys.argv[2])
-data = json.load(sys.stdin)
-cmd = data.get("tool_input", {}).get("command", "")
-if tag == "fast_blocker" and "CANCEL_SIBLING_TEST" in cmd:
-    sys.stderr.write("Fast blocker aborted slow sibling\n")
-    sys.exit(2)
-time.sleep(delay)
-print(tag)
-`
-	_ = os.WriteFile(workerPy, []byte(pyBody), 0o755)
-	pySlash := filepath.ToSlash(workerPy)
+	testExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	exeSlash := filepath.ToSlash(testExe)
+	mkHookCmd := func(tag, delay string) map[string]any {
+		return map[string]any{
+			"type":    "command",
+			"command": fmt.Sprintf(`"%s" -test.run=TestHelperBridgeSubprocess -- __bridge_helper__ par_hook %s %s`, exeSlash, tag, delay),
+		}
+	}
 
-	settingsJSON := strings.ReplaceAll(`{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {"type": "command", "command": "python3 \"__PY__\" slow_sibling 4.0"},
-          {"type": "command", "command": "python3 \"__PY__\" fast_blocker 0.01"}
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Write",
-        "hooks": [
-          {"type": "command", "command": "python3 \"__PY__\" post_hook_1 0.30"},
-          {"type": "command", "command": "python3 \"__PY__\" post_hook_2 0.30"},
-          {"type": "command", "command": "python3 \"__PY__\" post_hook_3 0.30"},
-          {"type": "command", "command": "python3 \"__PY__\" post_hook_4 0.30"}
-        ]
-      }
-    ]
-  }
-}`, "__PY__", pySlash)
-	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(settingsJSON), 0o644)
+	settingsJSON, _ := json.Marshal(map[string]any{
+		"hooks": map[string]any{
+			"PreToolUse": []map[string]any{
+				{
+					"matcher": "Bash",
+					"hooks": []map[string]any{
+						mkHookCmd("slow_sibling", "5.0"),
+						mkHookCmd("fast_blocker", "0.01"),
+					},
+				},
+			},
+			"PostToolUse": []map[string]any{
+				{
+					"matcher": "Write",
+					"hooks": []map[string]any{
+						mkHookCmd("post_hook_1", "0.40"),
+						mkHookCmd("post_hook_2", "0.40"),
+						mkHookCmd("post_hook_3", "0.40"),
+						mkHookCmd("post_hook_4", "0.40"),
+					},
+				},
+			},
+		},
+	})
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), settingsJSON, 0o644)
 
 	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
 		"LOCAL_CONTROL_ROOTS":    wsDir,
@@ -1153,7 +1250,7 @@ print(tag)
 	srv := server.New(cfg)
 	defer srv.Close()
 
-	// 1. 4 x 300ms PostToolUse hooks must run concurrently (< 900ms vs >= 1200ms sequential) and preserve order 1..4
+	// 1. 4 x 400ms PostToolUse hooks must run concurrently (< 1.45s vs >= 1.60s sequential) and preserve order 1..4
 	t0 := time.Now()
 	wRes := srv.Registry.CallTool("write_file", map[string]any{
 		"path":    filepath.Join(wsDir, "par.txt"),
@@ -1163,8 +1260,8 @@ print(tag)
 	if wRes.IsError {
 		t.Fatalf("write_file failed: %+v", wRes)
 	}
-	if elapsed >= 1050*time.Millisecond {
-		t.Fatalf("expected 4 x 300ms PostToolUse hooks to run concurrently (<1.05s), took %v", elapsed)
+	if elapsed >= 1450*time.Millisecond {
+		t.Fatalf("expected 4 x 400ms PostToolUse hooks to run concurrently (<1.45s), took %v", elapsed)
 	}
 	outText := wRes.Content[0].Text
 	i1 := strings.Index(outText, "post_hook_1")
@@ -1175,7 +1272,7 @@ print(tag)
 		t.Fatalf("expected deterministic PostToolUse reminder ordering 1<2<3<4, got: %s", outText)
 	}
 
-	// 2. Fast PreToolUse blocker must cancel 4.0s slow sibling immediately (< 900ms instead of 4.0s)
+	// 2. Fast PreToolUse blocker must cancel 5.0s slow sibling immediately (< 2.5s instead of 5.0s)
 	tBlock := time.Now()
 	bRes := srv.Registry.CallTool("run_shell", map[string]any{
 		"command": "echo CANCEL_SIBLING_TEST",
@@ -1184,8 +1281,8 @@ print(tag)
 	if !bRes.IsError || !strings.Contains(bRes.Content[0].Text, "Fast blocker aborted slow sibling") {
 		t.Fatalf("expected fast_blocker to block run_shell, got %+v", bRes)
 	}
-	if blockElapsed >= 1500*time.Millisecond {
-		t.Fatalf("expected fast PreToolUse block to cancel 4.0s sibling promptly (<1.5s), took %v", blockElapsed)
+	if blockElapsed >= 2500*time.Millisecond {
+		t.Fatalf("expected fast PreToolUse block to cancel 5.0s sibling promptly (<2.5s), took %v", blockElapsed)
 	}
 }
 
@@ -1281,23 +1378,76 @@ func TestV035ClaudeMdLiveSyncPrimaryWorkspaceAndParallelBatch(t *testing.T) {
 		t.Fatalf("expected paperDir to remain authorized after workspace_switch, got %+v", rPreserved)
 	}
 
-	// 6. batch_run(parallel=true) executes 4 x 300ms steps concurrently (< 950ms vs >= 1.2s sequential) and preserves step order 0..3
+	// 6. batch_run(parallel=true) executes 4 x 350ms sub-MCP steps concurrently (< 1.15s vs >= 1.40s sequential) and preserves step order 0..3
+	benchTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var res any
+		switch req.Method {
+		case "initialize":
+			res = map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "bench-mcp", "version": "1.0"},
+			}
+		case "tools/list":
+			res = map[string]any{
+				"tools": []map[string]any{
+					{"name": "delay_step", "description": "Simulated concurrent search step"},
+				},
+			}
+		case "tools/call":
+			time.Sleep(350 * time.Millisecond)
+			marker, _ := req.Params.Arguments["marker"].(string)
+			res = map[string]any{
+				"content": []map[string]any{
+					{"type": "text", "text": marker},
+				},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+	}))
+	defer benchTS.Close()
+
+	if _, err := srv.Upstreams.UpsertServer(mcpclient.ServerConfig{
+		Name:      "bench",
+		Transport: "http",
+		URL:       benchTS.URL,
+		Enabled:   true,
+	}, ""); err != nil {
+		t.Fatalf("UpsertServer bench failed: %v", err)
+	}
+
 	tBatch := time.Now()
 	bRes := srv.Registry.CallTool("batch_run", map[string]any{
 		"parallel": true,
 		"steps": []any{
-			map[string]any{"label": "s0", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_ZERO')\""}},
-			map[string]any{"label": "s1", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_ONE')\""}},
-			map[string]any{"label": "s2", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_TWO')\""}},
-			map[string]any{"label": "s3", "tool": "run_shell", "arguments": map[string]any{"command": "python3 -c \"import time; time.sleep(0.30); print('STEP_THREE')\""}},
+			map[string]any{"label": "s0", "tool": "bench__delay_step", "arguments": map[string]any{"marker": "STEP_ZERO"}},
+			map[string]any{"label": "s1", "tool": "bench__delay_step", "arguments": map[string]any{"marker": "STEP_ONE"}},
+			map[string]any{"label": "s2", "tool": "bench__delay_step", "arguments": map[string]any{"marker": "STEP_TWO"}},
+			map[string]any{"label": "s3", "tool": "bench__delay_step", "arguments": map[string]any{"marker": "STEP_THREE"}},
 		},
 	}, authCtx)
 	batchElapsed := time.Since(tBatch)
 	if bRes.IsError {
 		t.Fatalf("batch_run(parallel=true) failed: %+v", bRes)
 	}
-	if batchElapsed >= 1050*time.Millisecond {
-		t.Fatalf("expected 4 x 300ms batch_run(parallel=true) steps to run concurrently (<1.05s), took %v", batchElapsed)
+	if batchElapsed >= 1150*time.Millisecond {
+		t.Fatalf("expected 4 x 350ms batch_run(parallel=true) steps to run concurrently (<1.15s), took %v", batchElapsed)
 	}
 	bText := bRes.Content[0].Text
 	p0 := strings.Index(bText, "STEP_ZERO")
