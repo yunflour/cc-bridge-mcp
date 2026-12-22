@@ -1371,8 +1371,12 @@ func TestV035ClaudeMdLiveSyncPrimaryWorkspaceAndParallelBatch(t *testing.T) {
 		t.Fatalf("workspace_switch failed: %+v", sw)
 	}
 	rootsNow := cfg.State().AllowedRoots
-	if len(rootsNow) < 3 || rootsNow[0] != filepath.Clean(thirdDir) {
-		t.Fatalf("expected workspace_switch to promote thirdDir to AllowedRoots[0] while preserving existing roots, got %v", rootsNow)
+	realThird, err := filepath.EvalSymlinks(thirdDir)
+	if err != nil {
+		realThird = filepath.Clean(thirdDir)
+	}
+	if len(rootsNow) < 3 || !strings.EqualFold(filepath.Clean(rootsNow[0]), filepath.Clean(realThird)) {
+		t.Fatalf("expected workspace_switch to promote thirdDir (%s) to AllowedRoots[0] while preserving existing roots, got %v", realThird, rootsNow)
 	}
 	// Still allowed to read sample.txt in paperDir (preserved as authorized root!)
 	rPreserved := srv.Registry.CallTool("read_file", map[string]any{"path": filepath.Join(paperDir, "sample.txt")}, authCtx)

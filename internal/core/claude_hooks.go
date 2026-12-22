@@ -376,7 +376,7 @@ func resolveHookShell() (string, []string) {
 // node/python plugin hooks while falling back to the full shell whenever any shell syntax exists.
 func parseDirectHookExec(cmdStr string) (string, []string, bool) {
 	s := strings.TrimSpace(cmdStr)
-	if s == "" || strings.ContainsAny(s, "|&;<>()$`\n\r*?[{~=%!#\\'") {
+	if s == "" || strings.ContainsAny(s, "|&;<>()$`\n\r*?[{=%!#\\'") {
 		return "", nil, false
 	}
 	var tokens []string
@@ -409,6 +409,11 @@ func parseDirectHookExec(cmdStr string) (string, []string, bool) {
 	}
 	if len(tokens) == 0 {
 		return "", nil, false
+	}
+	for _, tok := range tokens {
+		if strings.HasPrefix(tok, "~") {
+			return "", nil, false
+		}
 	}
 	switch strings.ToLower(filepath.Base(tokens[0])) {
 	case "cd", "echo", "set", "export", "exit", "true", "false", "test":
@@ -483,14 +488,38 @@ func runSingleHookCommand(parentCtx context.Context, s ConfigState, h Discovered
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
+	var releaseMu sync.Mutex
+	var releaseJob func()
+	callRelease := func() {
+		releaseMu.Lock()
+		fn := releaseJob
+		releaseJob = nil
+		releaseMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
+	cmd.Cancel = func() error {
+		callRelease()
+		if cmd.Process != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 300 * time.Millisecond
+
 	if err := cmd.Start(); err != nil {
 		return "", err.Error(), 1, false
 	}
-	releaseJob, _ := bindChildLifetime(cmd)
-	err := cmd.Wait()
-	if releaseJob != nil {
-		releaseJob()
+	rj, _ := bindChildLifetime(cmd)
+	releaseMu.Lock()
+	releaseJob = rj
+	releaseMu.Unlock()
+	if ctx.Err() != nil {
+		callRelease()
 	}
+	err := cmd.Wait()
+	callRelease()
 	if ctx.Err() != nil {
 		return outBuf.String(), errBuf.String(), 124, true
 	}
