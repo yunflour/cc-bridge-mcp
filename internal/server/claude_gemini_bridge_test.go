@@ -2173,7 +2173,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 
 	// 12. Regression: failed or unknown whitelisted research tools must NOT credit researchCalls
 	cfg.UpdateState(func(cs *core.ConfigState) {
-		cs.PlanModeWhitelist = []string{"read_file", "mockdoc__*"}
+		cs.PlanModeWhitelist = []string{"read_file", "ghostmcp__*"}
 	})
 	if r := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Verify failed research does not unlock", "reset_research": true}, sessCtx); r.IsError {
 		t.Fatalf("enter_plan_mode failed: %+v", r)
@@ -2181,7 +2181,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 	if r := srv.Registry.CallTool("read_file", map[string]any{"path": filepath.Join(otherDir, "does_not_exist.go")}, sessCtx); !r.IsError {
 		t.Fatalf("expected read_file on missing file to fail, got: %+v", r)
 	}
-	if r := srv.Registry.CallTool("mockdoc__nonexistent_tool", map[string]any{"q": "x"}, sessCtx); !r.IsError {
+	if r := srv.Registry.CallTool("ghostmcp__nonexistent_tool", map[string]any{"q": "x"}, sessCtx); !r.IsError {
 		t.Fatalf("expected unknown wildcard-matched upstream tool to fail, got: %+v", r)
 	}
 	if r := srv.Registry.CallTool("exit_plan_mode", map[string]any{
