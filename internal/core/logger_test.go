@@ -90,8 +90,8 @@ func TestTunnelStateChangeHookAndConfigDebugPersistence(t *testing.T) {
 		changes = append(changes, s)
 	})
 
-	tm.applyConnectedURL("cloudflare_auth", "cloudflare_auth", "https://custom.example.com")
-	tm.applyConnectedURL("cloudflare_quick", "cloudflare_quick", "https://quick-demo.trycloudflare.com")
+	tm.applyConnectedURL(0, "cloudflare_auth", "cloudflare_auth", "https://custom.example.com")
+	tm.applyConnectedURL(0, "cloudflare_quick", "cloudflare_quick", "https://quick-demo.trycloudflare.com")
 	tm.Stop()
 
 	if len(changes) != 3 {

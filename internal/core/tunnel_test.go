@@ -482,8 +482,12 @@ func TestTunnelWatchdogDegradedAndImmediateRecovery(t *testing.T) {
 	tm := NewTunnelManager(cfg)
 	defer tm.Stop()
 
-	sub, unsub := tm.Subscribe()
-	defer unsub()
+	var sawDegraded atomic.Bool
+	tm.SetOnStateChange(func(snap TunnelSnapshot) {
+		if snap.Phase == "degraded" && snap.ConsecutiveProbeFailures >= 1 {
+			sawDegraded.Store(true)
+		}
+	})
 
 	var probeCalls atomic.Int32
 	var recoveryCalls atomic.Int32
@@ -496,7 +500,7 @@ func TestTunnelWatchdogDegradedAndImmediateRecovery(t *testing.T) {
 	tm.status = "connected"
 	tm.phase = "connected"
 	tm.publicURL = "https://demo-watchdog.trycloudflare.com"
-	tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+	tm.opts = TunnelOptions{Mode: "cloudflare_quick"}
 	tm.gen = 1
 	tm.watchdogInterval = 20 * time.Millisecond
 	tm.watchdogRetryInterval = 15 * time.Millisecond
@@ -523,28 +527,19 @@ func TestTunnelWatchdogDegradedAndImmediateRecovery(t *testing.T) {
 	tm.startWatchdogLocked(1, tm.publicURL, 8787)
 	tm.mu.Unlock()
 
-	sawDegraded := false
-	deadline := time.After(2 * time.Second)
-	for {
-		select {
-		case snap := <-sub:
-			if snap.Phase == "degraded" && snap.ConsecutiveProbeFailures >= 1 {
-				sawDegraded = true
-			}
-		case <-recoveryDone:
-			if !sawDegraded {
-				t.Fatalf("expected at least one degraded notification before recovery")
-			}
-			if got := probeCalls.Load(); got < 3 {
-				t.Fatalf("expected >= 3 public probe attempts before recovery, got %d", got)
-			}
-			if got := recoveryCalls.Load(); got != 1 {
-				t.Fatalf("expected exactly 1 immediate recovery call, got %d", got)
-			}
-			return
-		case <-deadline:
-			t.Fatalf("timed out waiting for watchdog recovery (probes=%d, degraded=%v, recoveries=%d)", probeCalls.Load(), sawDegraded, recoveryCalls.Load())
+	select {
+	case <-recoveryDone:
+		if !sawDegraded.Load() {
+			t.Fatalf("expected at least one degraded notification before recovery")
 		}
+		if got := probeCalls.Load(); got < 3 {
+			t.Fatalf("expected >= 3 public probe attempts before recovery, got %d", got)
+		}
+		if got := recoveryCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 immediate recovery call, got %d", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for watchdog recovery (probes=%d, degraded=%v, recoveries=%d)", probeCalls.Load(), sawDegraded.Load(), recoveryCalls.Load())
 	}
 }
 
@@ -566,7 +561,7 @@ func TestTunnelLayeredDiagnosisSkipsRestartForLocalNetworkAndPermanent(t *testin
 		tm.status = "connected"
 		tm.phase = "connected"
 		tm.publicURL = "https://local-down.trycloudflare.com"
-		tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+		tm.opts = TunnelOptions{Mode: "cloudflare_quick"}
 		tm.gen = 1
 		tm.watchdogInterval = 15 * time.Millisecond
 		tm.watchdogRetryInterval = 15 * time.Millisecond
@@ -628,7 +623,7 @@ func TestTunnelLayeredDiagnosisSkipsRestartForLocalNetworkAndPermanent(t *testin
 		tm.status = "connected"
 		tm.phase = "connected"
 		tm.publicURL = "https://net-down.trycloudflare.com"
-		tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+		tm.opts = TunnelOptions{Mode: "cloudflare_quick"}
 		tm.gen = 1
 		tm.watchdogInterval = 15 * time.Millisecond
 		tm.watchdogRetryInterval = 15 * time.Millisecond
@@ -717,7 +712,7 @@ func TestTunnelConcurrentRecoveryDeduplication(t *testing.T) {
 	tm.mode = "cloudflare_quick"
 	tm.desiredRunning = true
 	tm.status = "error"
-	tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+	tm.opts = TunnelOptions{Mode: "cloudflare_quick"}
 	tm.gen = 1
 	tm.startRecoveryFn = func(ctx context.Context, opts TunnelOptions) (TunnelSnapshot, error) {
 		cur := active.Add(1)
