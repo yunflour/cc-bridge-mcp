@@ -1269,7 +1269,7 @@ tr:hover td{background:var(--surface-2)}
                 <div class="row-desc">同一轮回复内连续调用工具保持解锁不死循环；AI 回复结束停顿超过该秒数后自动重锁，确保下一条新消息重新触发规划。</div>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex:none">
-                <input id="planTurnIdleSecondsInput" class="input mono tnum" type="number" min="1" max="7200" value="45" style="width:96px;text-align:right" />
+                <input id="planTurnIdleSecondsInput" class="input mono tnum" type="number" min="1" max="7200" value="45" style="width:96px;text-align:right" oninput="markPlanFormDirty()" />
                 <span style="font-size:13px;color:var(--text-2)">秒</span>
               </div>
             </div>
@@ -1294,7 +1294,7 @@ tr:hover td{background:var(--surface-2)}
                   <span>内置调研工具白名单（顿号 <span class="mono">、</span> 分隔）</span>
                   <span class="mono" id="planBuiltinCountLabel" style="color:var(--text-3)">0 项</span>
                 </div>
-                <textarea id="planWhitelistBuiltinInput" class="textarea mono" style="min-height:100px;line-height:1.65" placeholder="例如：claude_env、read_file、list_directory、search_files、skill_hub:read" oninput="syncPlanPillsFromInputs()"></textarea>
+                <textarea id="planWhitelistBuiltinInput" class="textarea mono" style="min-height:100px;line-height:1.65" placeholder="例如：claude_env、read_file、list_directory、search_files、skill_hub:read" oninput="markPlanFormDirty();syncPlanPillsFromInputs()"></textarea>
                 <div style="font-size:11.5px;color:var(--text-3);margin-top:8px">点击下方标签可快速增删内置只读工具：</div>
                 <div id="planWhitelistBuiltinPills" class="plan-pill-wrap"></div>
               </div>
@@ -1303,7 +1303,7 @@ tr:hover td{background:var(--surface-2)}
                   <span>外部子 MCP / 通配规则（顿号 <span class="mono">、</span> 分隔）</span>
                   <span class="mono" id="planExtraCountLabel" style="color:var(--text-3)">0 项</span>
                 </div>
-                <textarea id="planWhitelistExtraInput" class="textarea mono" style="min-height:100px;line-height:1.65" placeholder="例如：exa__*、parallel__*、duckduckgo__*、context7__*" oninput="syncPlanPillsFromInputs()"></textarea>
+                <textarea id="planWhitelistExtraInput" class="textarea mono" style="min-height:100px;line-height:1.65" placeholder="例如：exa__*、parallel__*、duckduckgo__*、context7__*" oninput="markPlanFormDirty();syncPlanPillsFromInputs()"></textarea>
                 <div style="font-size:11.5px;color:var(--text-3);margin-top:8px">点击下方标签可快速增删常用通配规则（<span class="mono">*__*</span> 放行全部子 MCP）：</div>
                 <div id="planWhitelistExtraPills" class="plan-pill-wrap"></div>
               </div>
@@ -1332,7 +1332,7 @@ tr:hover td{background:var(--surface-2)}
               <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{turn_idle_seconds}}')" title="单轮回复结束自动重锁间隔秒数">{{turn_idle_seconds}} <span style="opacity:.65">重锁秒数</span></button>
               <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{validation_errors}}')" title="exit_plan_mode 字段校验失败时的具体缺失说明">{{validation_errors}} <span style="opacity:.65">校验明细</span></button>
             </div>
-            <textarea id="planModePromptInput" class="textarea mono" style="min-height:176px;line-height:1.6" placeholder="Tool call blocked: {{reason}}..."></textarea>
+            <textarea id="planModePromptInput" class="textarea mono" style="min-height:176px;line-height:1.6" placeholder="Tool call blocked: {{reason}}..." oninput="markPlanFormDirty()"></textarea>
             <div class="plan-state-grid">
               <div class="plan-state-item"><div class="st-k">LOCKED</div><div class="st-v">未进规划且 0 调研：引导先调 enter_plan_mode 再调研</div></div>
               <div class="plan-state-item"><div class="st-k">LOCKED_RESEARCHED</div><div class="st-v">方案 B 免重读：提示已记录调研，补调 enter + exit 即可</div></div>
@@ -2107,7 +2107,8 @@ const state = {
   uptimeFetchedAt: Date.now(),
   showAllEngines: false,
   slowRetries: 0,
-  slowTimer: null
+  slowTimer: null,
+  _planDirty: false
 };
 
 const permGroups = {
@@ -2291,6 +2292,10 @@ const permPresets = {
   dev: { label: '开发模式', desc: '允许读写文件、安全白名单命令与截图，禁止任意命令与键鼠控制。', flags: { allowWrites: true, allowShell: true, allowUnsafeShell: false, allowScreenshot: true, allowOpen: true, allowGui: false, allowAgents: true } },
   full: { label: '完全控制', desc: '已开放全部读写、任意命令与桌面键鼠自动化能力，请妥善保管密钥。', flags: { allowWrites: true, allowShell: true, allowUnsafeShell: true, allowScreenshot: true, allowOpen: true, allowGui: true, allowAgents: true } }
 };
+const corePermKeys = Object.keys(permPresets.readonly.flags);
+function countCoreEnabledPerms(perms) {
+  return corePermKeys.filter(k => !!perms[k]).length;
+}
 
 function detectPermPreset(perms) {
   for (const [key, item] of Object.entries(permPresets)) {
@@ -2338,12 +2343,12 @@ function renderOverview() {
   }
   document.getElementById('mRoots').textContent = String((d.allowedRoots || []).length);
   const perms = d.permissions || {};
-  const enabledPerms = Object.values(perms).filter(Boolean).length;
+  const enabledPerms = countCoreEnabledPerms(perms);
   const presetKey = detectPermPreset(perms);
-  document.getElementById('mPerms').textContent = enabledPerms + ' / 7';
+  document.getElementById('mPerms').textContent = enabledPerms + ' / ' + corePermKeys.length;
   const permLvl = document.getElementById('mPermLevel');
   if (permLvl) permLvl.textContent = permPresets[presetKey] ? t('当前：{0}', t(permPresets[presetKey].label)) : t('当前：自定义权限组合');
-  document.getElementById('navPermCount').textContent = enabledPerms + '/7';
+  document.getElementById('navPermCount').textContent = enabledPerms + '/' + corePermKeys.length;
   document.getElementById('navRootCount').textContent = String((d.allowedRoots || []).length);
   document.getElementById('navLogCount').textContent = String((d.recentEvents || []).length);
 
@@ -2814,6 +2819,10 @@ function syncPlanPillsFromInputs() {
   }
 }
 
+function markPlanFormDirty() {
+  state._planDirty = true;
+}
+
 function togglePlanListItem(inputId, item) {
   const el = document.getElementById(inputId);
   if (!el) return;
@@ -2823,6 +2832,7 @@ function togglePlanListItem(inputId, item) {
   if (idx >= 0) list.splice(idx, 1);
   else list.push(norm);
   el.value = list.join('、');
+  markPlanFormDirty();
   syncPlanPillsFromInputs();
 }
 
@@ -2832,6 +2842,7 @@ function insertPlanPromptVar(token) {
   const start = el.selectionStart ?? el.value.length;
   const end = el.selectionEnd ?? el.value.length;
   el.value = el.value.slice(0, start) + token + el.value.slice(end);
+  markPlanFormDirty();
   el.focus();
   el.selectionStart = el.selectionEnd = start + token.length;
 }
@@ -2922,23 +2933,25 @@ function renderPlanModePanel() {
     else extraRules.push(norm);
   });
 
-  const builtinEl = document.getElementById('planWhitelistBuiltinInput');
-  if (builtinEl && document.activeElement !== builtinEl) {
-    builtinEl.value = builtinRules.join('、');
-  }
-  const extraEl = document.getElementById('planWhitelistExtraInput');
-  if (extraEl && document.activeElement !== extraEl) {
-    extraEl.value = extraRules.join('、');
-  }
-  syncPlanPillsFromInputs();
+  if (!state._planDirty) {
+    const builtinEl = document.getElementById('planWhitelistBuiltinInput');
+    if (builtinEl && document.activeElement !== builtinEl) {
+      builtinEl.value = builtinRules.join('、');
+    }
+    const extraEl = document.getElementById('planWhitelistExtraInput');
+    if (extraEl && document.activeElement !== extraEl) {
+      extraEl.value = extraRules.join('、');
+    }
+    syncPlanPillsFromInputs();
 
-  const idleEl = document.getElementById('planTurnIdleSecondsInput');
-  if (idleEl && document.activeElement !== idleEl) {
-    idleEl.value = String(turnIdle);
-  }
-  const promptEl = document.getElementById('planModePromptInput');
-  if (promptEl && document.activeElement !== promptEl) {
-    promptEl.value = pm.prompt || pm.defaultPrompt || '';
+    const idleEl = document.getElementById('planTurnIdleSecondsInput');
+    if (idleEl && document.activeElement !== idleEl) {
+      idleEl.value = String(turnIdle);
+    }
+    const promptEl = document.getElementById('planModePromptInput');
+    if (promptEl && document.activeElement !== promptEl) {
+      promptEl.value = pm.prompt || pm.defaultPrompt || '';
+    }
   }
 }
 
@@ -2963,6 +2976,7 @@ async function savePlanModeConfig() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ planModeWhitelist: merged, planModeTurnIdleSeconds: turnIdleSeconds, planModePrompt })
     });
+    state._planDirty = false;
     await loadAll(false);
     toast('Plan Mode 规划门禁配置已保存');
   } catch (err) {
@@ -2979,8 +2993,9 @@ async function restoreDefaultPlanWhitelist() {
     await api('/api/ui/admin/config', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ planModeWhitelist: defs, planModeTurnIdleSeconds: 45 })
+      body: JSON.stringify({ planModeWhitelist: defs })
     });
+    state._planDirty = false;
     await loadAll(false);
     toast('已恢复默认调研工具白名单');
   } catch (err) {
@@ -2996,6 +3011,7 @@ async function restoreDefaultPlanPrompt() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ planModePrompt: '' })
     });
+    state._planDirty = false;
     const promptEl = document.getElementById('planModePromptInput');
     if (promptEl) promptEl.value = defPrompt;
     await loadAll(false);
@@ -3046,7 +3062,7 @@ function renderPermissions() {
     if (permPresets[presetKey]) {
       descEl.textContent = t('当前预设「{0}」：{1}', t(permPresets[presetKey].label), t(permPresets[presetKey].desc));
     } else {
-      const enabledCount = Object.values(perms).filter(Boolean).length;
+      const enabledCount = countCoreEnabledPerms(perms);
       descEl.textContent = t('当前为自定义权限组合（已开启 {0} / 7 项），也可点击上方预设快速切换。', enabledCount);
     }
   }

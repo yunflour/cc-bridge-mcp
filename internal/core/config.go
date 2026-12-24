@@ -1558,29 +1558,34 @@ func (rc *RuntimeConfig) SavePlanModePrompt(custom string) error {
 	trimmed := strings.TrimSpace(custom)
 	isDefault := trimmed == "" || trimmed == strings.TrimSpace(DefaultPlanModePrompt())
 
-	rc.mu.Lock()
+	rc.mu.RLock()
 	artDir := rc.state.ArtifactDir
+	rc.mu.RUnlock()
+
+	if strings.TrimSpace(artDir) != "" {
+		promptPath := filepath.Join(artDir, PlanModePromptFileName)
+		if isDefault {
+			if err := os.Remove(promptPath); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else {
+			if err := os.MkdirAll(artDir, 0o700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(promptPath, []byte(trimmed+"\n"), 0o600); err != nil {
+				return err
+			}
+		}
+	}
+
+	rc.mu.Lock()
 	if isDefault {
 		rc.state.PlanModePrompt = DefaultPlanModePrompt()
 	} else {
 		rc.state.PlanModePrompt = trimmed
 	}
 	rc.mu.Unlock()
-
-	if strings.TrimSpace(artDir) == "" {
-		return nil
-	}
-	promptPath := filepath.Join(artDir, PlanModePromptFileName)
-	if isDefault {
-		if err := os.Remove(promptPath); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		return nil
-	}
-	if err := os.MkdirAll(artDir, 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(promptPath, []byte(trimmed+"\n"), 0o600)
+	return nil
 }
 
 // PersistToEnv writes current mutable runtime configuration back to EnvFilePath

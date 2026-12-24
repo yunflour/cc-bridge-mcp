@@ -392,7 +392,7 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 				if r.masking != nil {
 					res, _, _ = r.masking.MaskToolResult(name, res)
 				}
-				r.planGate.TouchAfterCall(r.config.State(), authCtx)
+				r.planGate.RecordAfterCall(r.config.State(), name, args, authCtx, !res.IsError)
 				r.audit.Record(core.AuditEvent{
 					Tool:       name,
 					OK:         !res.IsError,
@@ -448,7 +448,7 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 	if r.masking != nil {
 		res, _, _ = r.masking.MaskToolResult(name, res)
 	}
-	r.planGate.TouchAfterCall(r.config.State(), authCtx)
+	r.planGate.RecordAfterCall(r.config.State(), name, args, authCtx, !res.IsError)
 	r.audit.Record(core.AuditEvent{
 		Tool:       name,
 		OK:         !res.IsError,

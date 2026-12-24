@@ -115,6 +115,12 @@ func (m *PlanGateManager) getOrInitLocked(key string, s core.ConfigState, now ti
 // TouchAfterCall refreshes the turn activity timestamp after a tool finishes executing,
 // so a long-running shell/test command inside an unlocked turn never falsely expires the current turn.
 func (m *PlanGateManager) TouchAfterCall(s core.ConfigState, authCtx core.AuthContext) {
+	m.RecordAfterCall(s, "", nil, authCtx, false)
+}
+
+// RecordAfterCall refreshes the turn activity timestamp after a tool finishes executing
+// and credits substantive research calls only when the tool actually succeeded.
+func (m *PlanGateManager) RecordAfterCall(s core.ConfigState, toolName string, args map[string]any, authCtx core.AuthContext, succeeded bool) {
 	if m == nil || !s.PlanModeGate {
 		return
 	}
@@ -123,6 +129,11 @@ func (m *PlanGateManager) TouchAfterCall(s core.ConfigState, authCtx core.AuthCo
 	m.mu.Lock()
 	if st, ok := m.sessions[key]; ok {
 		st.UpdatedAt = now
+		if succeeded && st.Phase != "unlocked" && isSubstantiveResearchTool(toolName, args) {
+			st.ResearchCalls++
+			st.ResearchedTools = appendUniqueShort(st.ResearchedTools, toolName, 16)
+			st.ExpiredFromUnlocked = false
+		}
 	}
 	m.mu.Unlock()
 }
@@ -421,11 +432,6 @@ func (m *PlanGateManager) CheckBeforeCall(s core.ConfigState, toolName string, a
 	allowed, detailReason := IsToolAllowedInPlanPhase(toolName, args, wl)
 	if allowed {
 		st.UpdatedAt = now
-		if isSubstantiveResearchTool(toolName, args) {
-			st.ResearchCalls++
-			st.ResearchedTools = appendUniqueShort(st.ResearchedTools, toolName, 16)
-			st.ExpiredFromUnlocked = false
-		}
 		return nil
 	}
 
@@ -445,9 +451,6 @@ func savePlanArchive(artifactDir string, plan SubmittedPlan) string {
 	if err := os.MkdirAll(plansDir, 0o700); err != nil {
 		return ""
 	}
-	name := fmt.Sprintf("plan_%s.md", time.Now().UTC().Format("20060102_150405_000"))
-	fullPath := filepath.Join(plansDir, name)
-
 	var sb strings.Builder
 	sb.WriteString("# Plan Mode Archive\n\n")
 	sb.WriteString("- **Submitted At**: " + plan.SubmittedAt + "\n")
@@ -468,7 +471,34 @@ func savePlanArchive(artifactDir string, plan SubmittedPlan) string {
 	sb.WriteString("\n## Verification\n\n")
 	sb.WriteString(plan.Verification + "\n")
 
-	if err := os.WriteFile(fullPath, []byte(sb.String()), 0o600); err != nil {
+	ts := strings.ReplaceAll(time.Now().UTC().Format("20060102_150405.000"), ".", "_")
+	var fullPath string
+	var f *os.File
+	for seq := 0; seq < 100; seq++ {
+		name := fmt.Sprintf("plan_%s.md", ts)
+		if seq > 0 {
+			name = fmt.Sprintf("plan_%s_%02d.md", ts, seq)
+		}
+		candidate := filepath.Join(plansDir, name)
+		opened, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			fullPath = candidate
+			f = opened
+			break
+		}
+		if !os.IsExist(err) {
+			return ""
+		}
+	}
+	if f == nil {
+		return ""
+	}
+	if _, err := f.WriteString(sb.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(fullPath)
+		return ""
+	}
+	if err := f.Close(); err != nil {
 		return ""
 	}
 
@@ -686,17 +716,26 @@ func buildPlanModeTools(cfg *core.RuntimeConfig, planGate *PlanGateManager) []To
 					Verification: verification,
 					SubmittedAt:  now.UTC().Format(time.RFC3339),
 				}
-				archivePath := savePlanArchive(s.ArtifactDir, plan)
+				planPtr := &plan
 
 				st.Phase = "unlocked"
 				st.ExpiredFromUnlocked = false
-				st.ApprovedPlan = &plan
-				st.PlanFilePath = archivePath
+				st.ApprovedPlan = planPtr
+				st.PlanFilePath = ""
 				st.UnlockedAt = now
 				st.UpdatedAt = now
 				researchCalls := st.ResearchCalls
 				researched := append([]string(nil), st.ResearchedTools...)
 				planGate.mu.Unlock()
+
+				archivePath := savePlanArchive(s.ArtifactDir, plan)
+				if archivePath != "" {
+					planGate.mu.Lock()
+					if cur, ok := planGate.sessions[key]; ok && cur.ApprovedPlan == planPtr {
+						cur.PlanFilePath = archivePath
+					}
+					planGate.mu.Unlock()
+				}
 
 				return core.JSONResult(map[string]any{
 					"ok":              true,

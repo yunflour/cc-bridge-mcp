@@ -2170,6 +2170,85 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 	if r := srv.Registry.CallTool("write_file", map[string]any{"path": filepath.Join(otherDir, "new.txt"), "content": "nope"}, sessCtx); !r.IsError || !strings.Contains(r.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
 		t.Fatalf("expected write_file to be re-locked with custom prompt after workspace_switch, got: %+v", r)
 	}
+
+	// 12. Regression: failed or unknown whitelisted research tools must NOT credit researchCalls
+	cfg.UpdateState(func(cs *core.ConfigState) {
+		cs.PlanModeWhitelist = []string{"read_file", "mockdoc__*"}
+	})
+	if r := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Verify failed research does not unlock", "reset_research": true}, sessCtx); r.IsError {
+		t.Fatalf("enter_plan_mode failed: %+v", r)
+	}
+	if r := srv.Registry.CallTool("read_file", map[string]any{"path": filepath.Join(otherDir, "does_not_exist.go")}, sessCtx); !r.IsError {
+		t.Fatalf("expected read_file on missing file to fail, got: %+v", r)
+	}
+	if r := srv.Registry.CallTool("mockdoc__nonexistent_tool", map[string]any{"q": "x"}, sessCtx); !r.IsError {
+		t.Fatalf("expected unknown wildcard-matched upstream tool to fail, got: %+v", r)
+	}
+	if r := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Should still be blocked at zero research",
+		"findings":     "Attempted only failing research tool calls",
+		"steps":        []any{"Verify server rejects exit_plan_mode when researchCalls==0"},
+		"verification": "Expect RESEARCHING error",
+	}, sessCtx); !r.IsError || !strings.Contains(r.Content[0].Text, "researchCalls=0") {
+		t.Fatalf("expected failed/unknown research calls not to credit researchCalls, got: %+v", r)
+	}
+
+	// 13. Regression: back-to-back exit_plan_mode submissions within the same second create distinct archive files (no _000 overwrite)
+	otherFile := filepath.Join(otherDir, "sample.txt")
+	_ = os.WriteFile(otherFile, []byte("ok\n"), 0o644)
+	if r := srv.Registry.CallTool("read_file", map[string]any{"path": otherFile}, sessCtx); r.IsError {
+		t.Fatalf("expected valid read_file to succeed: %+v", r)
+	}
+	exitA := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "First plan archive in same second",
+		"findings":     "Read sample.txt successfully in otherDir",
+		"steps":        []any{"Submit first plan and check archive path"},
+		"verification": "Verify distinct archive path",
+	}, sessCtx)
+	exitB := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Second plan archive in same second",
+		"findings":     "Read sample.txt successfully in otherDir",
+		"steps":        []any{"Submit second plan immediately and check archive path"},
+		"verification": "Verify distinct archive path",
+	}, sessCtx)
+	var outA, outB struct {
+		PlanArchivePath string `json:"planArchivePath"`
+	}
+	_ = json.Unmarshal([]byte(exitA.Content[0].Text), &outA)
+	_ = json.Unmarshal([]byte(exitB.Content[0].Text), &outB)
+	if exitA.IsError || exitB.IsError || outA.PlanArchivePath == "" || outB.PlanArchivePath == "" || outA.PlanArchivePath == outB.PlanArchivePath {
+		t.Fatalf("expected distinct non-empty plan archive paths, got A=%q B=%q", outA.PlanArchivePath, outB.PlanArchivePath)
+	}
+	if _, err := os.Stat(outA.PlanArchivePath); err != nil {
+		t.Fatalf("expected first archive file to exist: %v", err)
+	}
+	if _, err := os.Stat(outB.PlanArchivePath); err != nil {
+		t.Fatalf("expected second archive file to exist: %v", err)
+	}
+
+	// 14. Regression: SavePlanModePrompt must not mutate in-memory prompt if disk persistence fails
+	blockingFile := filepath.Join(t.TempDir(), "not_a_dir")
+	_ = os.WriteFile(blockingFile, []byte("blocker"), 0o600)
+	prevArtDir := cfg.State().ArtifactDir
+	prevPrompt := cfg.State().PlanModePrompt
+	cfg.UpdateState(func(cs *core.ConfigState) { cs.ArtifactDir = blockingFile })
+	if err := cfg.SavePlanModePrompt("SHOULD_NOT_STICK_IN_MEMORY"); err == nil {
+		t.Fatalf("expected SavePlanModePrompt to fail when ArtifactDir is a regular file")
+	}
+	if got := cfg.State().PlanModePrompt; got != prevPrompt {
+		t.Fatalf("expected in-memory PlanModePrompt to remain unchanged on write error, got %q want %q", got, prevPrompt)
+	}
+	cfg.UpdateState(func(cs *core.ConfigState) { cs.ArtifactDir = prevArtDir })
+
+	// 15. Regression: Admin UI restoreDefaultPlanWhitelist does not reset planModeTurnIdleSeconds, uses corePermKeys & _planDirty
+	if strings.Contains(adminHTML, `body: JSON.stringify({ planModeWhitelist: defs, planModeTurnIdleSeconds: 45 })`) {
+		t.Fatalf("restoreDefaultPlanWhitelist must not overwrite planModeTurnIdleSeconds")
+	}
+	for _, must := range []string{`countCoreEnabledPerms`, `markPlanFormDirty`, `_planDirty`} {
+		if !strings.Contains(adminHTML, must) {
+			t.Fatalf("expected admin HTML to contain %q", must)
+		}
+	}
 }
 
 
