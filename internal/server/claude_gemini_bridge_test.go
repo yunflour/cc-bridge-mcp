@@ -2025,7 +2025,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 	})
 	cfgReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/config", bytes.NewReader(cfgBody))
 	cfgReq.Header.Set("Content-Type", "application/json")
-	cfgReq.Header.Set("X-MCP-Secret-Key", "plan-gate-secret")
+	cfgReq.Header.Set("X-Secret-Key", "plan-gate-secret")
 	cfgRec := httptest.NewRecorder()
 	h.ServeHTTP(cfgRec, cfgReq)
 	if cfgRec.Code != http.StatusOK {
@@ -2070,7 +2070,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		"verification": "Attempt write_file after reset",
 	}, sessCtx)
 	resetReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/plan-mode/reset", nil)
-	resetReq.Header.Set("X-MCP-Secret-Key", "plan-gate-secret")
+	resetReq.Header.Set("X-Secret-Key", "plan-gate-secret")
 	resetRec := httptest.NewRecorder()
 	h.ServeHTTP(resetRec, resetReq)
 	if resetRec.Code != http.StatusOK {
