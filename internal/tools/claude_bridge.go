@@ -98,7 +98,7 @@ func buildClaudeBridgeTools(
 						"enabled":          s.PlanModeGate,
 						"allowedWhitelist": effectivePlanWhitelist(s),
 						"turnIdleSeconds":  s.PlanModeTurnIdleSeconds,
-						"prompt":           core.RenderPlanModePrompt(s),
+						"workflow":         core.BuildPlanModeBriefRule(s),
 					},
 					"runtimeCapabilities": map[string]any{
 						"toolHooks":       hooksSummary,

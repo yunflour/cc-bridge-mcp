@@ -382,6 +382,19 @@ body{
 .provider-desc{font-size:12px;color:var(--text-3);line-height:1.45}
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
 @media(max-width:640px){.form-grid{grid-template-columns:1fr}}
+.plan-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.plan-state-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:12px}
+.plan-state-item{padding:8px 10px;border-radius:var(--radius-sm);border:1px solid var(--border);background:var(--bg);font-size:12px;line-height:1.45}
+.plan-state-item .st-k{font-family:var(--mono);font-size:11.5px;font-weight:600;color:var(--text);margin-bottom:2px}
+.plan-state-item .st-v{color:var(--text-3)}
+.plan-var-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:6px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text-2);font:500 11.5px var(--mono);cursor:pointer;transition:all .12s}
+.plan-var-chip:hover{border-color:var(--focus);color:var(--focus);background:var(--focus-soft)}
+.plan-pill-wrap{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.plan-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2);color:var(--text-2);font:500 11.5px var(--mono);cursor:pointer;transition:all .12s}
+.plan-pill:hover{border-color:var(--border-strong);color:var(--text)}
+.plan-pill.active{background:var(--focus-soft);color:var(--focus);border-color:var(--focus)}
+@media(max-width:760px){.plan-grid-2{grid-template-columns:1fr}.plan-state-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:520px){.plan-state-grid{grid-template-columns:1fr}}
 .field-label{display:block;font-size:12.5px;font-weight:500;color:var(--text-2);margin-bottom:5px}
 .spin{width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:sp .6s linear infinite;display:inline-block}
 @keyframes sp{to{transform:rotate(360deg)}}
@@ -592,6 +605,11 @@ tr:hover td{background:var(--surface-2)}
         <span>技能与规则</span>
         <span class="nav-badge tnum" id="navSkillCount">0</span>
       </button>
+      <button class="nav-btn" data-sec="planmode">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        <span>规划门禁</span>
+        <span class="nav-badge" id="navPlanBadge">关</span>
+      </button>
       <button class="nav-btn" data-sec="logs">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg>
         <span>审计日志</span>
@@ -642,6 +660,7 @@ tr:hover td{background:var(--surface-2)}
       <button class="nav-btn" data-sec="settings">安全</button>
       <button class="nav-btn" data-sec="mcp">外部 MCP</button>
       <button class="nav-btn" data-sec="skills">技能</button>
+      <button class="nav-btn" data-sec="planmode">规划门禁</button>
       <button class="nav-btn" data-sec="logs">日志</button>
     </div>
 
@@ -925,45 +944,6 @@ tr:hover td{background:var(--surface-2)}
         </div>
 
         <div class="card">
-          <div class="card-h">
-            <div>
-              <h3>Plan Mode 提示词、调研工具白名单与单轮锁状态</h3>
-              <span class="sub">开启强制先规划后：仅放行下方白名单工具调研，通过 exit_plan_mode 校验后本轮回复内不重复上锁；停顿超过间隔秒数后下一轮新消息自动重锁</span>
-            </div>
-            <div class="btn-group">
-              <button type="button" class="btn sm" onclick="resetPlanModeSessions()" title="将所有已解锁的 AI 立即重新上锁">立即重新上锁</button>
-              <button type="button" class="btn sm" onclick="restoreDefaultPlanWhitelist()">恢复默认白名单</button>
-              <button type="button" class="btn sm" onclick="restoreDefaultPlanPrompt()">恢复默认提示词</button>
-            </div>
-          </div>
-          <div class="card-b">
-            <div class="hint-bar" id="planModeStatusBar" style="margin-top:0;margin-bottom:12px">
-              <span id="planModeStatusText">Plan Mode 门禁：加载中...</span>
-            </div>
-            <div class="kv-label" style="margin-bottom:8px">内置调研工具白名单（勾选即可在规划锁定期间放行）</div>
-            <div id="planWhitelistBuiltinChips" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px"></div>
-            <div class="form-grid" style="align-items:start">
-              <div>
-                <div class="kv-label">自定义 / 子 MCP 白名单规则（逗号或换行分隔，支持 <span class="mono">exa__*</span>、<span class="mono">parallel__*</span>、<span class="mono">*__*</span> 通配）</div>
-                <textarea id="planWhitelistExtraInput" class="textarea mono" style="min-height:66px" placeholder="exa__*, parallel__*, duckduckgo__*, context7__*"></textarea>
-              </div>
-              <div>
-                <div class="kv-label">单轮回复结束自动重锁间隔（秒，默认 45 秒）</div>
-                <input id="planTurnIdleSecondsInput" class="input mono" type="number" min="1" max="7200" value="45" />
-                <div style="font-size:12px;color:var(--text-3);margin-top:6px">AI 在同一轮回复的连续工具调用中保持解锁不死循环；回复结束停顿超过该秒数后自动重新上锁，确保你下一条新消息重新触发规划。</div>
-              </div>
-            </div>
-            <div style="margin-top:14px">
-              <div class="kv-label">Plan Mode 提示词模板（支持 <span class="mono">{{whitelist}}</span>、<span class="mono">{{workspace}}</span>、<span class="mono">{{turn_idle_seconds}}</span> 动态变量；留空保存即恢复默认）</div>
-              <textarea id="planModePromptInput" class="textarea mono" style="min-height:140px;margin-top:6px" placeholder="自定义 Plan Mode 规划约束提示词..."></textarea>
-            </div>
-            <div class="btn-group" style="margin-top:12px">
-              <button type="button" class="btn primary" id="planWhitelistSaveBtn" onclick="savePlanModeConfig()">保存 Plan Mode 配置</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
           <div class="card-h"><h3>文件与命令</h3><span class="sub">影响代码编辑与终端执行能力</span></div>
           <div class="card-b" id="permGroupCore"></div>
         </div>
@@ -1220,6 +1200,149 @@ tr:hover td{background:var(--surface-2)}
             <textarea id="guideEditor" class="textarea" placeholder="编写全局协作规范或路径约定，MCP 客户端连接时会自动读取（支持 Ctrl+S 快捷保存）..."></textarea>
             <div class="btn-group" style="margin-top:12px">
               <button class="btn primary" onclick="saveGuide()">保存 GUIDE.md (Ctrl+S)</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3.6 Plan Mode Hard Gate (Extensions) -->
+      <section class="section" id="sec-planmode">
+        <div class="sec-head">
+          <div>
+            <h2>Plan Mode 规划门禁</h2>
+            <p>代码层强制先调研后规划：合规走完流程时静默零触发，拦截或校验失败时由后端状态机按当前阶段动态生成恢复指令。</p>
+          </div>
+          <div class="btn-group">
+            <span class="tag" id="planStatusBadge">未开启</span>
+            <button type="button" class="btn sm" onclick="resetPlanModeSessions()" title="将所有已解锁的 AI 活跃会话立即重新上锁">立即重新上锁</button>
+            <button type="button" class="btn sm primary" onclick="savePlanModeConfig()">保存配置</button>
+          </div>
+        </div>
+
+        <div class="metrics" style="margin-bottom:16px">
+          <div class="metric">
+            <div class="metric-k"><span>门禁状态</span></div>
+            <div class="metric-v" id="planMetricState">未开启</div>
+            <div class="metric-s" id="planMetricStateSub">未启用代码级规划拦截</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k"><span>最新会话阶段</span></div>
+            <div class="metric-v mono" id="planMetricPhase" style="font-size:16px">IDLE</div>
+            <div class="metric-s" id="planMetricSessions">活跃会话：0 个</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k"><span>调研白名单</span></div>
+            <div class="metric-v tnum" id="planMetricWlCount">0 项</div>
+            <div class="metric-s">内置只读 + 子 MCP 通配</div>
+          </div>
+          <div class="metric">
+            <div class="metric-k"><span>单轮重锁窗口</span></div>
+            <div class="metric-v tnum" id="planMetricIdle">45s</div>
+            <div class="metric-s">同轮连续工具循环免重锁</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>核心开关与单轮锁状态</h3>
+              <span class="sub">免重读模式（同轮预调研自动计入） · 回复停顿超时自动重锁并进入 EXPIRED 状态</span>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="row">
+              <div>
+                <div class="row-title">
+                  <span>启用强制先规划门禁</span>
+                  <span class="tag mono">PLAN_MODE_GATE</span>
+                </div>
+                <div class="row-desc">开启后服务端代码层拦截未解锁的写入、补丁与终端命令；AI 按完整流程执行时全程静默，零额外提示词干扰。</div>
+              </div>
+              <button type="button" class="switch" id="swPlanModeGate" role="switch" aria-checked="false" onclick="togglePlanModeGate()"></button>
+            </div>
+            <div class="row">
+              <div>
+                <div class="row-title">
+                  <span>单轮回复结束自动重锁间隔</span>
+                  <span class="tag mono">PLAN_MODE_TURN_IDLE_SECONDS</span>
+                </div>
+                <div class="row-desc">同一轮回复内连续调用工具保持解锁不死循环；AI 回复结束停顿超过该秒数后自动重锁，确保下一条新消息重新触发规划。</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex:none">
+                <input id="planTurnIdleSecondsInput" class="input mono tnum" type="number" min="1" max="7200" value="45" style="width:96px;text-align:right" />
+                <span style="font-size:13px;color:var(--text-2)">秒</span>
+              </div>
+            </div>
+            <div id="planSessionsBox" style="margin-top:12px"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>调研工具白名单</h3>
+              <span class="sub">规划锁定期间仅放行以下工具；统一使用顿号 <span class="mono">、</span> 分隔填写（也兼容逗号或换行）</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn sm" onclick="restoreDefaultPlanWhitelist()">恢复默认白名单</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="plan-grid-2">
+              <div>
+                <div class="kv-label" style="display:flex;justify-content:space-between;align-items:center">
+                  <span>内置调研工具白名单（顿号 <span class="mono">、</span> 分隔）</span>
+                  <span class="mono" id="planBuiltinCountLabel" style="color:var(--text-3)">0 项</span>
+                </div>
+                <textarea id="planWhitelistBuiltinInput" class="textarea mono" style="min-height:100px;line-height:1.65" placeholder="例如：claude_env、read_file、list_directory、search_files、skill_hub:read" oninput="syncPlanPillsFromInputs()"></textarea>
+                <div style="font-size:11.5px;color:var(--text-3);margin-top:8px">点击下方标签可快速增删内置只读工具：</div>
+                <div id="planWhitelistBuiltinPills" class="plan-pill-wrap"></div>
+              </div>
+              <div>
+                <div class="kv-label" style="display:flex;justify-content:space-between;align-items:center">
+                  <span>外部子 MCP / 通配规则（顿号 <span class="mono">、</span> 分隔）</span>
+                  <span class="mono" id="planExtraCountLabel" style="color:var(--text-3)">0 项</span>
+                </div>
+                <textarea id="planWhitelistExtraInput" class="textarea mono" style="min-height:100px;line-height:1.65" placeholder="例如：exa__*、parallel__*、duckduckgo__*、context7__*" oninput="syncPlanPillsFromInputs()"></textarea>
+                <div style="font-size:11.5px;color:var(--text-3);margin-top:8px">点击下方标签可快速增删常用通配规则（<span class="mono">*__*</span> 放行全部子 MCP）：</div>
+                <div id="planWhitelistExtraPills" class="plan-pill-wrap"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>动态状态提示词模板</h3>
+              <span class="sub">统一模板 + 后端状态机动态注入；合规执行时不触发，留空保存即恢复默认</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn sm" onclick="restoreDefaultPlanPrompt()">恢复默认模板</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div style="font-size:12px;color:var(--text-3);margin-bottom:8px">点击动态变量可插入光标处：</div>
+            <div class="chip-bar" style="margin-bottom:10px">
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{reason}}')" title="后端按当前拦截场景动态生成的精准原因">{{reason}} <span style="opacity:.65">原因</span></button>
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{plan_state}}')" title="当前状态机阶段：LOCKED / LOCKED_RESEARCHED / RESEARCHING / READY_TO_SUBMIT / PLAN_INVALID / EXPIRED">{{plan_state}} <span style="opacity:.65">状态</span></button>
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{next_action}}')" title="后端直接给出的下一步恢复操作，防止重复进 Plan Mode">{{next_action}} <span style="opacity:.65">下一步</span></button>
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{workspace}}')" title="当前主工作目录路径">{{workspace}} <span style="opacity:.65">工作区</span></button>
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{whitelist}}')" title="当前生效的调研工具白名单">{{whitelist}} <span style="opacity:.65">白名单</span></button>
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{turn_idle_seconds}}')" title="单轮回复结束自动重锁间隔秒数">{{turn_idle_seconds}} <span style="opacity:.65">重锁秒数</span></button>
+              <button type="button" class="plan-var-chip" onclick="insertPlanPromptVar('{{validation_errors}}')" title="exit_plan_mode 字段校验失败时的具体缺失说明">{{validation_errors}} <span style="opacity:.65">校验明细</span></button>
+            </div>
+            <textarea id="planModePromptInput" class="textarea mono" style="min-height:176px;line-height:1.6" placeholder="Tool call blocked: {{reason}}..."></textarea>
+            <div class="plan-state-grid">
+              <div class="plan-state-item"><div class="st-k">LOCKED</div><div class="st-v">未进规划且 0 调研：引导先调 enter_plan_mode 再调研</div></div>
+              <div class="plan-state-item"><div class="st-k">LOCKED_RESEARCHED</div><div class="st-v">方案 B 免重读：提示已记录调研，补调 enter + exit 即可</div></div>
+              <div class="plan-state-item"><div class="st-k">RESEARCHING</div><div class="st-v">已进规划但 0 调研：引导用白名单工具核实代码，勿重进</div></div>
+              <div class="plan-state-item"><div class="st-k">READY_TO_SUBMIT</div><div class="st-v">已完成调研未交计划：引导直接调 exit_plan_mode 解锁</div></div>
+              <div class="plan-state-item"><div class="st-k">PLAN_INVALID</div><div class="st-v">计划内容敷衍残缺：列出缺失项，引导修正后直接重提</div></div>
+              <div class="plan-state-item"><div class="st-k">EXPIRED</div><div class="st-v">跨轮空闲超时已重锁：引导开启新一轮规划周期</div></div>
+            </div>
+            <div class="btn-group" style="margin-top:14px">
+              <button type="button" class="btn primary" id="planWhitelistSaveBtn" onclick="savePlanModeConfig()">保存 Plan Mode 配置 (Ctrl+S)</button>
             </div>
           </div>
         </div>
@@ -1990,7 +2113,7 @@ const state = {
 const permGroups = {
   gemini: [
     { key: 'geminiNativeApproval', title: 'Google Gemini 原生平台审批（越界自动拦截）', env: 'GEMINI_NATIVE_APPROVAL', desc: '开启后：授权工作目录内的读写、命令、Skill 与子 MCP 免确认自动执行；任何越出工作目录的操作将强制转交 external_* / workspace_switch 工具，直接在 Google Gemini 聊天界面弹出确认卡片审批，Windows 本机零弹窗。' },
-    { key: 'planModeGate', title: '强制先规划模式（Plan Mode 代码级硬门禁）', env: 'PLAN_MODE_GATE', desc: '开启后：服务端代码层拦截所有未规划的写入/编辑/终端命令，强制 AI 先调用 enter_plan_mode 并使用下方调研白名单工具核实代码，提交结构化 exit_plan_mode 计划通过校验后自动解锁本轮工作区修改权限。' },
+    { key: 'planModeGate', title: '强制先规划模式（Plan Mode 代码级硬门禁）', env: 'PLAN_MODE_GATE', desc: '开启后服务端代码层拦截未规划的写入/编辑/终端命令；合规走完流程静默零触发，可在左侧「扩展与监控 → 规划门禁」配置顿号白名单、单轮锁与动态状态提示词。' },
     { key: 'autoSyncClaudeMcp', title: 'Claude Code 子 MCP 零配置自动同步', env: 'AUTO_SYNC_CLAUDE_MCP', desc: '自动扫描并挂载工作区 .mcp.json、~/.claude.json（含项目级配置）及已安装 Claude 插件中的子 MCP 服务。' },
     { key: 'autoEnableSkills', title: '本地 Skills 自动启用', env: 'AUTO_ENABLE_SKILLS', desc: '自动启用工作区 .claude/skills、插件技能与全局 ~/.claude/skills，新增技能无需手动勾选即可被按需读取。' }
   ],
@@ -2016,6 +2139,7 @@ const sectionTitles = {
   roots: '授权目录',
   mcp: '外部 MCP 聚合',
   skills: '技能与规则',
+  planmode: 'Plan Mode 规划门禁',
   settings: '服务与安全',
   logs: '审计日志'
 };
@@ -2624,62 +2748,193 @@ async function stopTunnel() {
 }
 
 const planBuiltinToolOptions = [
-  { id: 'claude_env', label: 'claude_env（环境与规则）' },
-  { id: 'read_file', label: 'read_file（读文件）' },
-  { id: 'list_directory', label: 'list_directory（列目录）' },
-  { id: 'search_files', label: 'search_files（搜文件/内容）' },
-  { id: 'code_diagnostics', label: 'code_diagnostics（代码诊断）' },
-  { id: 'skill_hub:read', label: 'skill_hub:read（读技能/文档）' },
-  { id: 'transfer_file:read', label: 'transfer_file:read（只读文件校验）' },
-  { id: 'batch_run', label: 'batch_run（批量调研）' },
-  { id: 'local_skills', label: 'local_skills（技能目录）' },
-  { id: 'take_screenshot', label: 'take_screenshot（桌面截图）' },
-  { id: 'computer_status', label: 'computer_status（设备状态）' },
-  { id: 'localmcp_info', label: 'localmcp_info（服务只读信息）' },
-  { id: 'desktop_inspect', label: 'desktop_inspect（窗口树查看）' },
-  { id: 'agent_list', label: 'agent_list（会话与引擎只读）' }
+  { id: 'claude_env', tip: '读取环境、CLAUDE.md 与技能目录' },
+  { id: 'read_file', tip: '读取工作区文件' },
+  { id: 'list_directory', tip: '列出目录结构' },
+  { id: 'search_files', tip: '全文/文件名检索' },
+  { id: 'code_diagnostics', tip: '代码静态诊断' },
+  { id: 'skill_hub:read', tip: '只读加载 SKILL.md 与参考文档' },
+  { id: 'transfer_file:read', tip: '只读文件状态与分块读取' },
+  { id: 'batch_run', tip: '批量并行调研调用' },
+  { id: 'local_skills', tip: '列出本机技能列表' },
+  { id: 'take_screenshot', tip: '桌面截图观察' },
+  { id: 'computer_status', tip: '查看宿主机状态' },
+  { id: 'localmcp_info', tip: '只读服务状态查询' },
+  { id: 'gemini_bootstrap', tip: 'Gemini 连接引导' },
+  { id: 'desktop_inspect', tip: '窗口元素树只读查看' },
+  { id: 'agent_list', tip: '本机引擎与会话只读列表' }
+];
+const planExtraPresetOptions = [
+  { id: 'exa__*', tip: 'Exa 联网与学术检索' },
+  { id: 'parallel__*', tip: 'Parallel 深度检索与抓取' },
+  { id: 'duckduckgo__*', tip: 'DuckDuckGo 备选检索' },
+  { id: 'context7__*', tip: 'Context7 官方库文档查询' },
+  { id: '*__*', tip: '放行全部外部子 MCP 工具' }
 ];
 const planBuiltinToolSet = new Set(planBuiltinToolOptions.map(x => x.id));
+
+function splitPlanTools(raw) {
+  const seen = new Set();
+  const out = [];
+  String(raw || '').split(/[、,，;；\r\n]+/).forEach(part => {
+    const s = part.trim().toLowerCase();
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    out.push(s);
+  });
+  return out;
+}
+
+function syncPlanPillsFromInputs() {
+  const builtinList = splitPlanTools(document.getElementById('planWhitelistBuiltinInput')?.value || '');
+  const extraList = splitPlanTools(document.getElementById('planWhitelistExtraInput')?.value || '');
+  const builtinSet = new Set(builtinList);
+  const extraSet = new Set(extraList);
+
+  const bCnt = document.getElementById('planBuiltinCountLabel');
+  if (bCnt) bCnt.textContent = t('{0} 项', builtinList.length);
+  const eCnt = document.getElementById('planExtraCountLabel');
+  if (eCnt) eCnt.textContent = t('{0} 项', extraList.length);
+
+  const bPills = document.getElementById('planWhitelistBuiltinPills');
+  if (bPills) {
+    bPills.innerHTML = planBuiltinToolOptions.map(opt => {
+      const active = builtinSet.has(opt.id);
+      return '<button type="button" class="plan-pill' + (active ? ' active' : '') + '" title="' + esc(t(opt.tip)) + '" onclick="togglePlanListItem(\'planWhitelistBuiltinInput\',\'' + esc(opt.id) + '\')">' +
+        (active ? '✓ ' : '+ ') + esc(opt.id) + '</button>';
+    }).join('');
+  }
+  const ePills = document.getElementById('planWhitelistExtraPills');
+  if (ePills) {
+    ePills.innerHTML = planExtraPresetOptions.map(opt => {
+      const active = extraSet.has(opt.id);
+      return '<button type="button" class="plan-pill' + (active ? ' active' : '') + '" title="' + esc(t(opt.tip)) + '" onclick="togglePlanListItem(\'planWhitelistExtraInput\',\'' + esc(opt.id) + '\')">' +
+        (active ? '✓ ' : '+ ') + esc(opt.id) + '</button>';
+    }).join('');
+  }
+}
+
+function togglePlanListItem(inputId, item) {
+  const el = document.getElementById(inputId);
+  if (!el) return;
+  const list = splitPlanTools(el.value);
+  const norm = String(item || '').trim().toLowerCase();
+  const idx = list.indexOf(norm);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.push(norm);
+  el.value = list.join('、');
+  syncPlanPillsFromInputs();
+}
+
+function insertPlanPromptVar(token) {
+  const el = document.getElementById('planModePromptInput');
+  if (!el) return;
+  const start = el.selectionStart ?? el.value.length;
+  const end = el.selectionEnd ?? el.value.length;
+  el.value = el.value.slice(0, start) + token + el.value.slice(end);
+  el.focus();
+  el.selectionStart = el.selectionEnd = start + token.length;
+}
+
+async function togglePlanModeGate() {
+  const cur = !!(state.data?.permissions?.planModeGate ?? state.data?.planMode?.enabled);
+  await togglePerm('planModeGate', !cur);
+}
 
 function renderPlanModePanel() {
   const pm = state.data?.planMode || {};
   const enabled = !!(state.data?.permissions?.planModeGate ?? pm.enabled);
   const wl = Array.isArray(pm.whitelist) && pm.whitelist.length ? pm.whitelist : (pm.defaultWhitelist || []);
-  const wlSet = new Set(wl.map(x => String(x).toLowerCase()));
   const rt = pm.runtime || {};
+  const turnIdle = Number(pm.turnIdleSeconds || 45);
 
-  const statusTextEl = document.getElementById('planModeStatusText');
-  if (statusTextEl) {
-    if (!enabled) {
-      statusTextEl.textContent = t('当前门禁未开启：所有工具按上方权限直接执行。可随时开启上方「强制先规划模式」开关以拦截未规划的写入与命令。');
+  const navBadge = document.getElementById('navPlanBadge');
+  if (navBadge) {
+    navBadge.textContent = enabled ? t('开') : t('关');
+    navBadge.style.background = enabled ? 'var(--ok-bg)' : '';
+    navBadge.style.color = enabled ? 'var(--ok)' : '';
+  }
+  const stBadge = document.getElementById('planStatusBadge');
+  if (stBadge) {
+    stBadge.textContent = enabled ? t('已启用') : t('未开启');
+    stBadge.className = 'tag ' + (enabled ? 'ok' : '');
+  }
+  const swEl = document.getElementById('swPlanModeGate');
+  if (swEl) swEl.setAttribute('aria-checked', enabled ? 'true' : 'false');
+
+  const mState = document.getElementById('planMetricState');
+  if (mState) {
+    mState.textContent = enabled ? t('已启用') : t('未开启');
+    mState.style.color = enabled ? 'var(--ok)' : '';
+  }
+  const mStateSub = document.getElementById('planMetricStateSub');
+  if (mStateSub) {
+    mStateSub.textContent = enabled ? t('代码级硬门禁运行中') : t('点击下方开关即可随时启用');
+  }
+  const activeCnt = Number(rt.activeSessions || 0);
+  const phaseLabelMap = { locked: 'LOCKED', planning: 'PLANNING', unlocked: 'UNLOCKED' };
+  const mPhase = document.getElementById('planMetricPhase');
+  if (mPhase) {
+    mPhase.textContent = enabled ? (phaseLabelMap[rt.latestPhase] || 'IDLE') : 'OFF';
+    mPhase.style.color = rt.latestPhase === 'unlocked' ? 'var(--ok)' : (rt.latestPhase === 'planning' ? 'var(--focus)' : '');
+  }
+  const mSess = document.getElementById('planMetricSessions');
+  if (mSess) {
+    mSess.textContent = activeCnt > 0
+      ? t('活跃会话：{0} · 调研 {1} 次', activeCnt, Number(rt.latestResearchCalls || 0))
+      : t('活跃会话：0 个（等待接入）');
+  }
+  const mWl = document.getElementById('planMetricWlCount');
+  if (mWl) mWl.textContent = t('{0} 项', wl.length);
+  const mIdle = document.getElementById('planMetricIdle');
+  if (mIdle) mIdle.textContent = turnIdle + 's';
+
+  const sessBox = document.getElementById('planSessionsBox');
+  if (sessBox) {
+    const sessions = Array.isArray(rt.sessions) ? rt.sessions : [];
+    if (!sessions.length) {
+      sessBox.innerHTML = '<div class="hint-bar" style="margin-top:0"><span>' +
+        esc(enabled ? t('当前无活跃会话：下一条工具调用进入后将自动按状态机追踪并显示在此处。') : t('门禁未启用：所有工具按「权限控制」设置直接放行。')) +
+        '</span></div>';
     } else {
-      const cnt = Number(rt.activeSessions || 0);
-      const phaseMap = { locked: '已上锁（等待规划）', planning: '规划调研中', unlocked: '已通过计划校验解锁' };
-      const phaseLabel = phaseMap[rt.latestPhase] || '等待会话接入';
-      const extraGoal = rt.latestPlanGoal ? (' · 最近计划：' + rt.latestPlanGoal) : '';
-      statusTextEl.textContent = t('门禁已启用 · 活跃会话：{0} · 最新状态：{1}（调研次数：{2}）{3}', cnt, t(phaseLabel), Number(rt.latestResearchCalls || 0), extraGoal);
+      const rowsHtml = sessions.map(s => {
+        const tagCls = s.phase === 'unlocked' ? 'ok' : (s.phase === 'planning' ? 'rec' : 'warn');
+        const phaseTxt = (s.phase || 'locked').toUpperCase();
+        const toolsTxt = Array.isArray(s.researchedTools) && s.researchedTools.length ? (' · ' + s.researchedTools.slice(0, 4).join('、')) : '';
+        const goalTxt = s.planGoal || s.taskSummary || '-';
+        return '<tr>' +
+          '<td class="mono" style="font-size:12px">' + esc(s.sessionKey || 'default') + '</td>' +
+          '<td><span class="tag ' + tagCls + '">' + esc(phaseTxt) + '</span></td>' +
+          '<td class="mono tnum" style="font-size:12px">' + esc(String(s.researchCalls || 0)) + esc(toolsTxt) + '</td>' +
+          '<td style="font-size:12.5px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(goalTxt) + '">' + esc(goalTxt) + '</td>' +
+          '</tr>';
+      }).join('');
+      sessBox.innerHTML = '<div class="table-wrap"><table><thead><tr><th>会话标识</th><th>阶段</th><th>本轮调研</th><th>当前任务 / 计划目标</th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
     }
   }
 
-  const chipsEl = document.getElementById('planWhitelistBuiltinChips');
-  if (chipsEl) {
-    chipsEl.innerHTML = planBuiltinToolOptions.map(opt => {
-      const checked = wlSet.has(opt.id);
-      return '<label style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;cursor:pointer;background:' + (checked ? 'var(--bg-soft)' : 'transparent') + '">' +
-        '<input type="checkbox" class="plan-wl-builtin" value="' + esc(opt.id) + '"' + (checked ? ' checked' : '') + ' />' +
-        '<span class="mono" style="font-size:12px">' + esc(t(opt.label)) + '</span>' +
-      '</label>';
-    }).join('');
-  }
+  const builtinRules = [];
+  const extraRules = [];
+  wl.forEach(r => {
+    const norm = String(r || '').trim().toLowerCase();
+    if (!norm) return;
+    if (planBuiltinToolSet.has(norm)) builtinRules.push(norm);
+    else extraRules.push(norm);
+  });
 
-  const extraRules = wl.filter(r => !planBuiltinToolSet.has(String(r).toLowerCase()));
+  const builtinEl = document.getElementById('planWhitelistBuiltinInput');
+  if (builtinEl && document.activeElement !== builtinEl) {
+    builtinEl.value = builtinRules.join('、');
+  }
   const extraEl = document.getElementById('planWhitelistExtraInput');
   if (extraEl && document.activeElement !== extraEl) {
-    extraEl.value = extraRules.join(', ');
+    extraEl.value = extraRules.join('、');
   }
+  syncPlanPillsFromInputs();
+
   const idleEl = document.getElementById('planTurnIdleSecondsInput');
   if (idleEl && document.activeElement !== idleEl) {
-    idleEl.value = String(pm.turnIdleSeconds || 45);
+    idleEl.value = String(turnIdle);
   }
   const promptEl = document.getElementById('planModePromptInput');
   if (promptEl && document.activeElement !== promptEl) {
@@ -2691,10 +2946,16 @@ async function savePlanModeConfig() {
   const btn = document.getElementById('planWhitelistSaveBtn');
   if (btn) btn.disabled = true;
   try {
-    const selected = Array.from(document.querySelectorAll('.plan-wl-builtin:checked')).map(el => el.value);
-    const extraRaw = (document.getElementById('planWhitelistExtraInput')?.value || '').trim();
-    const extra = extraRaw ? extraRaw.split(/[,;\r\n]+/).map(s => s.trim()).filter(Boolean) : [];
-    const merged = [...selected, ...extra];
+    const builtinList = splitPlanTools(document.getElementById('planWhitelistBuiltinInput')?.value || '');
+    const extraList = splitPlanTools(document.getElementById('planWhitelistExtraInput')?.value || '');
+    const seen = new Set();
+    const merged = [];
+    [...builtinList, ...extraList].forEach(item => {
+      if (!seen.has(item)) {
+        seen.add(item);
+        merged.push(item);
+      }
+    });
     const turnIdleSeconds = Math.max(1, Math.min(7200, Number(document.getElementById('planTurnIdleSecondsInput')?.value || 45)));
     const planModePrompt = document.getElementById('planModePromptInput')?.value ?? '';
     await api('/api/ui/admin/config', {
@@ -2703,7 +2964,7 @@ async function savePlanModeConfig() {
       body: JSON.stringify({ planModeWhitelist: merged, planModeTurnIdleSeconds: turnIdleSeconds, planModePrompt })
     });
     await loadAll(false);
-    toast('Plan Mode 提示词与白名单配置已保存');
+    toast('Plan Mode 规划门禁配置已保存');
   } catch (err) {
     toast(err.message || '保存配置失败', true);
   } finally {
@@ -2738,9 +2999,9 @@ async function restoreDefaultPlanPrompt() {
     const promptEl = document.getElementById('planModePromptInput');
     if (promptEl) promptEl.value = defPrompt;
     await loadAll(false);
-    toast('已恢复默认 Plan Mode 提示词');
+    toast('已恢复默认动态状态提示词模板');
   } catch (err) {
-    toast(err.message || '恢复提示词失败', true);
+    toast(err.message || '恢复模板失败', true);
   }
 }
 
@@ -5234,6 +5495,8 @@ document.addEventListener('keydown', (e) => {
     if (document.querySelector('.modal-backdrop.open')) return;
     if (document.activeElement && document.activeElement.id === 'guideEditor') return;
     e.preventDefault();
+    const activeSec = document.querySelector('.section.active')?.id;
+    if (activeSec === 'sec-planmode') { savePlanModeConfig(); return; }
     saveAllConfig();
   }
 });

@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the cc-bridge-mcp release version.
-const Version = "0.3.7"
+const Version = "0.3.8"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
@@ -68,7 +68,7 @@ func NormalizePlanModeWhitelist(items []string) []string {
 	out := make([]string, 0, len(items))
 	for _, raw := range items {
 		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-			return r == ',' || r == ';' || r == '\n' || r == '\r'
+			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；' || r == '\n' || r == '\r'
 		}) {
 			s := strings.ToLower(strings.TrimSpace(part))
 			if s == "" {
@@ -100,15 +100,27 @@ const (
 	DefaultPlanModeTurnIdleSecs  = 45
 )
 
-const defaultPlanModePromptTemplate = `- Code-level Plan Mode Gate is ACTIVE (Primary Workspace: {{workspace}}). All write, edit, patch, and shell tools are HARD-BLOCKED until you complete a research-backed plan.
-- For pure Q&A or code reading, you can freely use whitelisted research tools directly: {{whitelist}}.
-- Before making ANY file edit or running shell commands, you MUST strictly follow this 3-step workflow:
-  1. Call enter_plan_mode(task=...) to lock into planning state.
-  2. Use whitelisted research tools (at least 1 real call) to inspect existing files, symbols, and configs—NEVER guess or rush into editing blindly.
-  3. Call exit_plan_mode(goal, findings, target_files, steps, verification) with concrete research findings and implementation steps. Once validated, the server AUTOMATICALLY unlocks all workspace write and shell tools for the rest of THIS reply turn (do NOT re-enter plan mode while finishing the current turn).
-- After you finish replying to the user and stay idle for {{turn_idle_seconds}} seconds, the gate automatically re-locks so the user's next message starts fresh with research and planning.`
+const defaultPlanModePromptTemplate = `Tool call blocked: {{reason}}
 
-// DefaultPlanModePrompt returns the built-in default Plan Mode prompt template (supporting {{whitelist}}, {{workspace}}, {{turn_idle_seconds}}).
+Workspace: {{workspace}}
+Plan status: {{plan_state}}
+Allowed tools: {{whitelist}}
+
+{{next_action}}
+
+Read-only tasks may proceed using the allowed tools.`
+
+// PlanPromptContext holds dynamic state-machine fields injected into the unified Plan Mode template
+// when a tool call is blocked or plan validation fails.
+type PlanPromptContext struct {
+	Reason           string
+	PlanState        string
+	NextAction       string
+	ValidationErrors string
+}
+
+// DefaultPlanModePrompt returns the built-in default Plan Mode prompt template
+// (supporting {{reason}}, {{plan_state}}, {{next_action}}, {{validation_errors}}, {{whitelist}}, {{workspace}}, {{turn_idle_seconds}}).
 func DefaultPlanModePrompt() string {
 	return defaultPlanModePromptTemplate
 }
@@ -128,8 +140,18 @@ func loadPlanModePrompt(artifactDir string) string {
 	return trimmed
 }
 
-// RenderPlanModePrompt renders the effective Plan Mode prompt (custom or default) with live placeholders expanded.
+// RenderPlanModePrompt renders the effective Plan Mode prompt with default LOCKED context.
 func RenderPlanModePrompt(s ConfigState) string {
+	return RenderPlanModePromptWithContext(s, PlanPromptContext{
+		Reason:     "Plan Mode required.",
+		PlanState:  "LOCKED",
+		NextAction: "Call enter_plan_mode(task=...) to begin planning.",
+	})
+}
+
+// RenderPlanModePromptWithContext renders the effective Plan Mode prompt (custom or default)
+// with both static workspace metadata and live backend state-machine placeholders expanded.
+func RenderPlanModePromptWithContext(s ConfigState, ctx PlanPromptContext) string {
 	tpl := strings.TrimSpace(s.PlanModePrompt)
 	if tpl == "" {
 		tpl = DefaultPlanModePrompt()
@@ -146,12 +168,41 @@ func RenderPlanModePrompt(s ConfigState) string {
 	if ws == "" {
 		ws = s.Cwd
 	}
+	reason := strings.TrimSpace(ctx.Reason)
+	if reason == "" {
+		reason = "Plan Mode required."
+	}
+	planState := strings.TrimSpace(ctx.PlanState)
+	if planState == "" {
+		planState = "LOCKED"
+	}
+	nextAction := strings.TrimSpace(ctx.NextAction)
+	if nextAction == "" {
+		nextAction = "Call enter_plan_mode(task=...) to begin planning."
+	}
 	rep := strings.NewReplacer(
+		"{{reason}}", reason,
+		"{{plan_state}}", planState,
+		"{{next_action}}", nextAction,
+		"{{validation_errors}}", strings.TrimSpace(ctx.ValidationErrors),
 		"{{whitelist}}", strings.Join(wl, ", "),
 		"{{workspace}}", ws,
 		"{{turn_idle_seconds}}", strconv.Itoa(secs),
 	)
 	return rep.Replace(tpl)
+}
+
+// BuildPlanModeBriefRule returns a single-line factual workflow summary for MCP initialize and claude_env,
+// keeping the custom PlanModePrompt completely silent unless AI violates the gate or skips steps.
+func BuildPlanModeBriefRule(s ConfigState) string {
+	secs := s.PlanModeTurnIdleSeconds
+	if secs <= 0 {
+		secs = DefaultPlanModeTurnIdleSecs
+	}
+	return fmt.Sprintf(
+		"Write/edit/shell tools are locked per reply turn (auto-relock after %ds idle). Read-only research tools remain open; before mutating files or running commands, complete: enter_plan_mode(task) -> whitelisted research (>=1 call) -> exit_plan_mode(goal, findings, steps, verification).",
+		secs,
+	)
 }
 
 func clampPlanModeTurnIdleSeconds(v int) int {

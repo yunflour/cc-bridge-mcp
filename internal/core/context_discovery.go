@@ -313,7 +313,7 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 	}
 
 	if s.PlanModeGate {
-		sb.WriteString("\n[Mandatory Plan Mode Gate Policy — Server-Enforced]\n" + RenderPlanModePrompt(s) + "\n")
+		sb.WriteString("\n[Mandatory Plan Mode Gate Policy — Server-Enforced]\n- " + BuildPlanModeBriefRule(s) + "\n")
 	}
 
 	if guidePath, guideText := DiscoverGuideFile(s); guideText != "" {

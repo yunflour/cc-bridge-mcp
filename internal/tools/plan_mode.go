@@ -5,6 +5,7 @@
 package tools
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,15 +29,16 @@ type SubmittedPlan struct {
 }
 
 type planSessionState struct {
-	SessionKey      string
-	Phase           string // "locked", "planning", "unlocked"
-	TaskSummary     string
-	ResearchCalls   int
-	ResearchedTools []string
-	ApprovedPlan    *SubmittedPlan
-	PlanFilePath    string
-	UpdatedAt       time.Time
-	UnlockedAt      time.Time
+	SessionKey          string
+	Phase               string // "locked", "planning", "unlocked"
+	ExpiredFromUnlocked bool   // true when a previously unlocked turn auto-relocked after idle timeout
+	TaskSummary         string
+	ResearchCalls       int
+	ResearchedTools     []string
+	ApprovedPlan        *SubmittedPlan
+	PlanFilePath        string
+	UpdatedAt           time.Time
+	UnlockedAt          time.Time
 }
 
 // PlanGateManager enforces code-level Plan Mode gating per MCP session.
@@ -96,7 +98,9 @@ func (m *PlanGateManager) getOrInitLocked(key string, s core.ConfigState, now ti
 		return st
 	}
 	if !st.UpdatedAt.IsZero() && now.Sub(st.UpdatedAt) > m.turnIdleDuration(s) {
+		wasUnlocked := st.Phase == "unlocked"
 		st.Phase = "locked"
+		st.ExpiredFromUnlocked = wasUnlocked
 		st.TaskSummary = ""
 		st.ResearchCalls = 0
 		st.ResearchedTools = nil
@@ -163,7 +167,11 @@ func (m *PlanGateManager) Summary(s core.ConfigState) map[string]any {
 	var latestTime time.Time
 	for k, st := range m.sessions {
 		if !st.UpdatedAt.IsZero() && now.Sub(st.UpdatedAt) > ttl {
-			delete(m.sessions, k)
+			// Keep recently expired unlocked sessions in memory (up to 2h) so the next user turn
+			// accurately emits Plan status: EXPIRED instead of losing prior unlock history on /admin polling.
+			if st.Phase != "unlocked" || now.Sub(st.UpdatedAt) > 2*time.Hour {
+				delete(m.sessions, k)
+			}
 			continue
 		}
 		entry := item{
@@ -256,21 +264,21 @@ func isActionAllowedForReadRule(toolName string, args map[string]any) (bool, str
 		case "", "list", "load", "load_agent":
 			return true, ""
 		default:
-			return false, fmt.Sprintf("skill_hub action=%q 属于可执行/副作用操作，规划阶段仅放行只读动作 (list / load / load_agent)", act)
+			return false, fmt.Sprintf("skill_hub action=%q executes side effects; only read-only actions (list/load/load_agent) are allowed before plan approval", act)
 		}
 	case "transfer_file":
 		switch act {
 		case "stat", "read", "read_chunk":
 			return true, ""
 		default:
-			return false, fmt.Sprintf("transfer_file action=%q 属于写入/删除/网络传输操作，规划阶段仅放行只读动作 (stat / read / read_chunk)", act)
+			return false, fmt.Sprintf("transfer_file action=%q mutates or transfers files; only read-only actions (stat/read/read_chunk) are allowed before plan approval", act)
 		}
 	case "localmcp_info":
 		switch act {
 		case "", "info", "status", "stats", "check", "report_issue":
 			return true, ""
 		default:
-			return false, fmt.Sprintf("localmcp_info action=%q 属于配置变更/更新动作，规划阶段仅放行只读动作", act)
+			return false, fmt.Sprintf("localmcp_info action=%q modifies server state; only read-only actions are allowed before plan approval", act)
 		}
 	default:
 		return true, ""
@@ -348,6 +356,50 @@ func appendUniqueShort(list []string, item string, limit int) []string {
 	return append(list, item)
 }
 
+func buildBlockedPlanPromptContext(st *planSessionState, s core.ConfigState, toolName, detailReason string) core.PlanPromptContext {
+	secs := s.PlanModeTurnIdleSeconds
+	if secs <= 0 {
+		secs = core.DefaultPlanModeTurnIdleSecs
+	}
+	toolDetail := detailReason
+	if toolDetail == "" {
+		toolDetail = fmt.Sprintf("tool %q is not in allowed research tools", toolName)
+	}
+
+	switch {
+	case st.Phase == "locked" && st.ExpiredFromUnlocked && st.ResearchCalls == 0:
+		return core.PlanPromptContext{
+			PlanState:  "EXPIRED",
+			Reason:     fmt.Sprintf("Plan authorization expired after %ds turn idle (%s).", secs, toolDetail),
+			NextAction: "Call enter_plan_mode(task=...) to begin a new planning cycle for this turn, inspect relevant context with allowed tools, then submit your plan via exit_plan_mode.",
+		}
+	case st.Phase == "locked" && st.ResearchCalls > 0:
+		return core.PlanPromptContext{
+			PlanState:  fmt.Sprintf("LOCKED_RESEARCHED (researchCalls=%d)", st.ResearchCalls),
+			Reason:     fmt.Sprintf("Plan Mode declaration required before editing or running commands (%s).", toolDetail),
+			NextAction: fmt.Sprintf("Your %d research call(s) in this turn are already recorded (no re-reading required). Call enter_plan_mode(task=...) first, then submit your plan via exit_plan_mode.", st.ResearchCalls),
+		}
+	case st.Phase == "locked":
+		return core.PlanPromptContext{
+			PlanState:  "LOCKED",
+			Reason:     fmt.Sprintf("Plan Mode required (%s).", toolDetail),
+			NextAction: "Call enter_plan_mode(task=...) to begin, inspect workspace context using at least one allowed tool, then submit your plan via exit_plan_mode.",
+		}
+	case st.Phase == "planning" && st.ResearchCalls < 1:
+		return core.PlanPromptContext{
+			PlanState:  "RESEARCHING",
+			Reason:     fmt.Sprintf("Workspace research required before editing or running commands (%s).", toolDetail),
+			NextAction: "Inspect relevant workspace files, symbols, or configuration using at least one allowed tool (do NOT call enter_plan_mode again), then submit an evidence-based plan via exit_plan_mode.",
+		}
+	default: // planning && ResearchCalls >= 1
+		return core.PlanPromptContext{
+			PlanState:  fmt.Sprintf("READY_TO_SUBMIT (researchCalls=%d)", st.ResearchCalls),
+			Reason:     fmt.Sprintf("Plan submission required before editing or running commands (%s).", toolDetail),
+			NextAction: "Call exit_plan_mode(goal, findings, target_files, steps, verification) with a concrete plan based on your research findings (do NOT call enter_plan_mode again).",
+		}
+	}
+}
+
 // CheckBeforeCall enforces Plan Mode gating before executing any built-in or upstream MCP tool.
 func (m *PlanGateManager) CheckBeforeCall(s core.ConfigState, toolName string, args map[string]any, authCtx core.AuthContext) error {
 	if m == nil || !s.PlanModeGate {
@@ -372,22 +424,13 @@ func (m *PlanGateManager) CheckBeforeCall(s core.ConfigState, toolName string, a
 		if isSubstantiveResearchTool(toolName, args) {
 			st.ResearchCalls++
 			st.ResearchedTools = appendUniqueShort(st.ResearchedTools, toolName, 16)
+			st.ExpiredFromUnlocked = false
 		}
 		return nil
 	}
 
-	reasonPart := fmt.Sprintf("工具 %q 不在规划调研白名单内", toolName)
-	if detailReason != "" {
-		reasonPart = detailReason
-	}
-	promptGuidance := core.RenderPlanModePrompt(s)
-	return fmt.Errorf(
-		"[Plan Mode 硬门禁拦截] 当前处于 %q 状态，禁止执行写入或命令类工具（%s）。\n"+
-			"请严格遵守以下 Plan Mode 规则：\n%s",
-		st.Phase,
-		reasonPart,
-		promptGuidance,
-	)
+	pctx := buildBlockedPlanPromptContext(st, s, toolName, detailReason)
+	return errors.New(core.RenderPlanModePromptWithContext(s, pctx))
 }
 
 func runeCountTrimmed(s string) int {
@@ -487,6 +530,7 @@ func buildPlanModeTools(cfg *core.RuntimeConfig, planGate *PlanGateManager) []To
 					st.UnlockedAt = time.Time{}
 				}
 				st.Phase = "planning"
+				st.ExpiredFromUnlocked = false
 				st.TaskSummary = task
 				st.UpdatedAt = now
 				researchCount := st.ResearchCalls
@@ -504,8 +548,7 @@ func buildPlanModeTools(cfg *core.RuntimeConfig, planGate *PlanGateManager) []To
 					"researchCallsSoFar":   researchCount,
 					"researchedTools":      researched,
 					"allowedResearchTools": wl,
-					"planningInstructions": core.RenderPlanModePrompt(s),
-					"nextStep":             "Use the allowed research tools to inspect relevant files/context (at least 1 research call is required), then call exit_plan_mode(goal, findings, target_files, steps, verification) to automatically unlock all workspace write and shell tools for the rest of this reply turn.",
+					"nextStep":             "Inspect relevant context with allowedResearchTools (>=1 research call in this turn), then call exit_plan_mode(goal, findings, target_files, steps, verification) to unlock write/shell tools for this reply turn.",
 				})
 			},
 		},
@@ -569,35 +612,70 @@ func buildPlanModeTools(cfg *core.RuntimeConfig, planGate *PlanGateManager) []To
 				st := planGate.getOrInitLocked(key, s, now)
 
 				if s.PlanModeGate && st.Phase == "locked" {
+					secs := s.PlanModeTurnIdleSeconds
+					if secs <= 0 {
+						secs = core.DefaultPlanModeTurnIdleSecs
+					}
+					var pctx core.PlanPromptContext
+					switch {
+					case st.ExpiredFromUnlocked && st.ResearchCalls == 0:
+						pctx = core.PlanPromptContext{
+							PlanState:  "EXPIRED",
+							Reason:     fmt.Sprintf("Plan authorization expired after %ds turn idle; enter_plan_mode must be called before exit_plan_mode.", secs),
+							NextAction: "Call enter_plan_mode(task=...) to start a new planning cycle, inspect workspace context with allowed tools, then call exit_plan_mode.",
+						}
+					case st.ResearchCalls > 0:
+						pctx = core.PlanPromptContext{
+							PlanState:  fmt.Sprintf("LOCKED_RESEARCHED (researchCalls=%d)", st.ResearchCalls),
+							Reason:     "Plan Mode declaration required: enter_plan_mode must be called before exit_plan_mode.",
+							NextAction: fmt.Sprintf("Your %d research call(s) in this turn are already recorded (no re-reading required). Call enter_plan_mode(task=...) first, then resubmit exit_plan_mode.", st.ResearchCalls),
+						}
+					default:
+						pctx = core.PlanPromptContext{
+							PlanState:  "LOCKED",
+							Reason:     "Plan Mode required: enter_plan_mode must be called before exit_plan_mode.",
+							NextAction: "Call enter_plan_mode(task=...) first, inspect workspace context using at least one allowed tool, then submit your plan via exit_plan_mode.",
+						}
+					}
 					planGate.mu.Unlock()
-					return core.ErrorResult(fmt.Errorf("[Plan Mode 校验拒绝] 尚未进入规划态：请先调用 enter_plan_mode(task=...) 进入规划阶段，完成只读调研后再调用 exit_plan_mode。"))
+					return core.ErrorResult(errors.New(core.RenderPlanModePromptWithContext(s, pctx)))
 				}
 				if s.PlanModeGate && st.ResearchCalls < 1 {
-					wl := effectivePlanWhitelist(s)
+					pctx := core.PlanPromptContext{
+						PlanState:  "RESEARCHING (researchCalls=0)",
+						Reason:     "Workspace research required before exit_plan_mode (researchCalls=0).",
+						NextAction: "Inspect relevant files, symbols, or configuration using at least one allowed tool (do NOT call enter_plan_mode again), then submit your plan via exit_plan_mode.",
+					}
 					planGate.mu.Unlock()
-					return core.ErrorResult(fmt.Errorf(
-						"[Plan Mode 校验拒绝] 检测到尚未调用任何调研工具读取工作区代码或上下文（researchCalls=0）。"+
-							"请先使用白名单调研工具（%s）核实现有代码后，再调用 exit_plan_mode 提交计划。",
-						strings.Join(wl, ", "),
-					))
+					return core.ErrorResult(errors.New(core.RenderPlanModePromptWithContext(s, pctx)))
 				}
 
 				var missing []string
 				if runeCountTrimmed(goal) < 8 {
-					missing = append(missing, "goal 需至少 8 个有效字符以明确目标")
+					missing = append(missing, "goal must be at least 8 characters")
 				}
 				if runeCountTrimmed(findings) < 15 {
-					missing = append(missing, "findings 需至少 15 个有效字符以说明调研到的现有代码/上下文事实")
+					missing = append(missing, "findings must be at least 15 characters of concrete workspace facts")
 				}
 				if len(steps) == 0 || combinedStepRunes < 15 {
-					missing = append(missing, "steps 需至少包含 1 条具体修改步骤且合并长度 >= 15 个字符")
+					missing = append(missing, "steps must include at least 1 concrete step (>= 15 characters combined)")
 				}
 				if runeCountTrimmed(verification) < 6 {
-					missing = append(missing, "verification 需至少 6 个有效字符以说明验证方式")
+					missing = append(missing, "verification must be at least 6 characters")
 				}
 				if len(missing) > 0 {
+					valErrs := strings.Join(missing, "; ")
 					planGate.mu.Unlock()
-					return core.ErrorResult(fmt.Errorf("[Plan Mode 校验拒绝] 计划内容不完整或过于敷衍：%s。", strings.Join(missing, "；")))
+					if s.PlanModeGate {
+						pctx := core.PlanPromptContext{
+							PlanState:        "PLAN_INVALID",
+							Reason:           "Plan validation failed: " + valErrs,
+							ValidationErrors: valErrs,
+							NextAction:       "Address the validation errors (" + valErrs + ") and resubmit directly via exit_plan_mode (do NOT call enter_plan_mode again).",
+						}
+						return core.ErrorResult(errors.New(core.RenderPlanModePromptWithContext(s, pctx)))
+					}
+					return core.ErrorResult(fmt.Errorf("Plan validation failed: %s", valErrs))
 				}
 
 				plan := SubmittedPlan{
@@ -611,6 +689,7 @@ func buildPlanModeTools(cfg *core.RuntimeConfig, planGate *PlanGateManager) []To
 				archivePath := savePlanArchive(s.ArtifactDir, plan)
 
 				st.Phase = "unlocked"
+				st.ExpiredFromUnlocked = false
 				st.ApprovedPlan = &plan
 				st.PlanFilePath = archivePath
 				st.UnlockedAt = now
@@ -628,7 +707,7 @@ func buildPlanModeTools(cfg *core.RuntimeConfig, planGate *PlanGateManager) []To
 					"researchedTools": researched,
 					"planArchivePath": archivePath,
 					"plan":            plan,
-					"message":         "Plan validated and approved automatically. All workspace write and shell tools are now unlocked for the rest of this reply turn (do not re-enter plan mode until this turn is finished; the gate will auto-relock after idle between user turns).",
+					"message":         "Plan approved. Editing and shell access granted for this reply turn. Resume the original task.",
 				})
 			},
 		},

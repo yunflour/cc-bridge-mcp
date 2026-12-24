@@ -22,6 +22,7 @@ import (
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
 	"github.com/x500x/local-mcp-go/internal/server"
+	"github.com/x500x/local-mcp-go/internal/ui"
 )
 
 func TestGeminiNativeApprovalDualTierAndWorkspaceGuard(t *testing.T) {
@@ -1897,7 +1898,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		}
 	}
 
-	// 1. In initial LOCKED phase, ALL mutating / shell / disallowed actions are HARD-BLOCKED
+	// 1. In initial LOCKED phase (Scenario 1A), ALL mutating / shell / disallowed actions are HARD-BLOCKED with Plan status: LOCKED
 	blockedCalls := []struct {
 		name string
 		args map[string]any
@@ -1910,8 +1911,8 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 	}
 	for _, tc := range blockedCalls {
 		res := srv.Registry.CallTool(tc.name, tc.args, sessCtx)
-		if !res.IsError || !strings.Contains(res.Content[0].Text, "Plan Mode") {
-			t.Fatalf("expected %s to be hard-blocked by Plan Mode gate, got: %+v", tc.name, res)
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "Plan Mode") || !strings.Contains(res.Content[0].Text, "Plan status: LOCKED") {
+			t.Fatalf("expected %s to be hard-blocked by Plan Mode gate (LOCKED), got: %+v", tc.name, res)
 		}
 	}
 	// Verify batch_run recursively blocks mutating write_file sub-step while locked
@@ -1920,7 +1921,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 			map[string]any{"tool": "write_file", "arguments": map[string]any{"path": mainFile, "content": "batch-hacked"}},
 		},
 	}, sessCtx)
-	if !strings.Contains(badBatch.Content[0].Text, "Plan Mode") {
+	if !strings.Contains(badBatch.Content[0].Text, "Plan Mode") || !strings.Contains(badBatch.Content[0].Text, "Plan status: LOCKED") {
 		t.Fatalf("expected batch_run write_file sub-step to be blocked by Plan Mode gate, got: %s", badBatch.Content[0].Text)
 	}
 	diskCheck, _ := os.ReadFile(mainFile)
@@ -1928,21 +1929,25 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		t.Fatalf("blocked write calls mutated disk file: %q", string(diskCheck))
 	}
 
-	// 2. Submitting exit_plan_mode before enter_plan_mode is rejected
+	// 2. Submitting exit_plan_mode before enter_plan_mode is rejected (Scenario 1A: LOCKED)
 	prematureExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
 		"goal":         "Refactor Hello function cleanly",
 		"findings":     "Checked app.go and found Hello returns old string",
 		"steps":        []any{"Update Hello in app.go to return new string"},
 		"verification": "Run unit test and verify content",
 	}, sessCtx)
-	if !prematureExit.IsError || !strings.Contains(prematureExit.Content[0].Text, "enter_plan_mode") {
-		t.Fatalf("expected exit_plan_mode before enter_plan_mode to be rejected, got: %+v", prematureExit)
+	if !prematureExit.IsError || !strings.Contains(prematureExit.Content[0].Text, "enter_plan_mode") || !strings.Contains(prematureExit.Content[0].Text, "Plan status: LOCKED") {
+		t.Fatalf("expected exit_plan_mode before enter_plan_mode to be rejected (LOCKED), got: %+v", prematureExit)
 	}
 
-	// 3. Entering plan mode without any research calls -> exit_plan_mode MUST be rejected
+	// 3. Entering plan mode without any research calls -> write_file and exit_plan_mode both emit Scenario 2 (RESEARCHING)
 	enterRes := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Upgrade app.go greeting"}, sessCtx)
 	if enterRes.IsError || !strings.Contains(enterRes.Content[0].Text, `"phase":"planning"`) {
 		t.Fatalf("enter_plan_mode failed: %+v", enterRes)
+	}
+	researchingWrite := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "no-research-write"}, sessCtx)
+	if !researchingWrite.IsError || !strings.Contains(researchingWrite.Content[0].Text, "Plan status: RESEARCHING") {
+		t.Fatalf("expected write_file during zero-research planning to emit RESEARCHING, got: %+v", researchingWrite)
 	}
 	zeroResearchExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
 		"goal":         "Upgrade app.go greeting cleanly",
@@ -1950,8 +1955,8 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		"steps":        []any{"Edit app.go and update return string"},
 		"verification": "Verify file content after edit",
 	}, sessCtx)
-	if !zeroResearchExit.IsError || !strings.Contains(zeroResearchExit.Content[0].Text, "researchCalls=0") {
-		t.Fatalf("expected zero-research exit_plan_mode to fail, got: %+v", zeroResearchExit)
+	if !zeroResearchExit.IsError || !strings.Contains(zeroResearchExit.Content[0].Text, "researchCalls=0") || !strings.Contains(zeroResearchExit.Content[0].Text, "RESEARCHING") {
+		t.Fatalf("expected zero-research exit_plan_mode to fail with RESEARCHING, got: %+v", zeroResearchExit)
 	}
 
 	// 4. Whitelisted research tools succeed in planning phase (read_file, skill_hub:load, transfer_file:stat, mockdoc__*)
@@ -1968,18 +1973,24 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		t.Fatalf("whitelisted upstream sub-MCP mockdoc__* failed: %+v", r)
 	}
 
-	// 5. Trivial / low-effort exit_plan_mode payload is still rejected
+	// 4b. Scenario 3 (READY_TO_SUBMIT): writing after research without calling exit_plan_mode emits READY_TO_SUBMIT (never tells AI to re-enter plan mode)
+	readyWrite := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "forgot-exit-plan"}, sessCtx)
+	if !readyWrite.IsError || !strings.Contains(readyWrite.Content[0].Text, "READY_TO_SUBMIT") || !strings.Contains(readyWrite.Content[0].Text, "exit_plan_mode") {
+		t.Fatalf("expected write_file after research before exit_plan_mode to emit READY_TO_SUBMIT, got: %+v", readyWrite)
+	}
+
+	// 5. Scenario 4 (PLAN_INVALID): Trivial / low-effort exit_plan_mode payload fails with PLAN_INVALID and concrete validation details
 	lazyExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
 		"goal":         "fix",
 		"findings":     "ok",
 		"steps":        []any{"do it"},
 		"verification": "test",
 	}, sessCtx)
-	if !lazyExit.IsError {
-		t.Fatalf("expected trivial exit_plan_mode payload to be rejected, got: %+v", lazyExit)
+	if !lazyExit.IsError || !strings.Contains(lazyExit.Content[0].Text, "Plan status: PLAN_INVALID") || !strings.Contains(lazyExit.Content[0].Text, "goal must be at least 8 characters") {
+		t.Fatalf("expected trivial exit_plan_mode payload to fail with PLAN_INVALID, got: %+v", lazyExit)
 	}
 
-	// 6. Complete research-backed exit_plan_mode auto-approves and archives plan markdown
+	// 6. Scenario 5: Complete research-backed exit_plan_mode auto-approves cleanly and archives plan markdown
 	goodExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
 		"goal":         "Update Hello greeting in app.go to v2",
 		"findings":     "Read app.go: Hello() currently returns \"old\"; helper.go returns 1.",
@@ -1987,8 +1998,8 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		"steps":        []any{"Edit app.go to return \"v2\" and update helper.go if needed"},
 		"verification": "Read back modified files and run shell check",
 	}, sessCtx)
-	if goodExit.IsError || !strings.Contains(goodExit.Content[0].Text, `"phase":"unlocked"`) {
-		t.Fatalf("expected good exit_plan_mode to auto-unlock, got: %+v", goodExit)
+	if goodExit.IsError || !strings.Contains(goodExit.Content[0].Text, `"phase":"unlocked"`) || !strings.Contains(goodExit.Content[0].Text, "Plan approved. Editing and shell access granted") {
+		t.Fatalf("expected good exit_plan_mode to auto-unlock with Scenario 5 approval message, got: %+v", goodExit)
 	}
 	var exitOut struct {
 		PlanArchivePath string `json:"planArchivePath"`
@@ -2014,12 +2025,23 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		t.Fatalf("expected run_shell to succeed after unlock: %+v", r)
 	}
 
-	// 8. Admin API: update planModeWhitelist, planModeTurnIdleSeconds, AND custom planModePrompt,
-	//    verify .env + plan_mode_prompt.md persistence and live injection into instructions/enter_plan_mode/errors!
+	// 8. Admin API: verify Chinese enumeration comma (顿号 '、') whitelist parsing + custom unified dynamic template persistence
+	//    and silent normal init (custom prompt only triggers on violations!)
+	normTest := core.NormalizePlanModeWhitelist([]string{"claude_env、read_file、list_directory，search_files"})
+	if len(normTest) != 4 || normTest[0] != "claude_env" || normTest[3] != "search_files" {
+		t.Fatalf("expected NormalizePlanModeWhitelist to split Chinese '、' and '，', got: %#v", normTest)
+	}
+	adminHTML := ui.RenderAdminConsoleHTML("test-node", core.Version, "zh-CN", "zh-CN")
+	for _, must := range []string{`data-sec="planmode"`, `id="sec-planmode"`, `id="planWhitelistBuiltinInput"`, `{{plan_state}}`, `{{next_action}}`} {
+		if !strings.Contains(adminHTML, must) {
+			t.Fatalf("expected rendered /admin HTML to contain %q", must)
+		}
+	}
+
 	h := srv.Handler()
-	customPrompt := "CUSTOM_PLAN_PROMPT_SENTINEL: 必须先调研 [{{whitelist}}] 再改 {{workspace}}（单轮空闲 {{turn_idle_seconds}} 秒重锁）"
+	customPrompt := "CUSTOM_PLAN_PROMPT_SENTINEL | state={{plan_state}} | reason={{reason}} | next={{next_action}} | errs={{validation_errors}} | wl=[{{whitelist}}] | ws={{workspace}} | idle={{turn_idle_seconds}}s"
 	cfgBody, _ := json.Marshal(map[string]any{
-		"planModeWhitelist":       []string{"read_file", "list_directory"},
+		"planModeWhitelist":       []string{"claude_env、read_file、list_directory"},
 		"planModeTurnIdleSeconds": 1,
 		"planModePrompt":          customPrompt,
 	})
@@ -2032,7 +2054,7 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		t.Fatalf("admin/config plan mode update failed: %d %s", cfgRec.Code, cfgRec.Body.String())
 	}
 	envRaw, _ := os.ReadFile(filepath.Join(wsDir, ".env"))
-	if !strings.Contains(string(envRaw), "PLAN_MODE_WHITELIST=read_file,list_directory") || !strings.Contains(string(envRaw), "PLAN_MODE_TURN_IDLE_SECONDS=1") {
+	if !strings.Contains(string(envRaw), "PLAN_MODE_WHITELIST=claude_env,read_file,list_directory") || !strings.Contains(string(envRaw), "PLAN_MODE_TURN_IDLE_SECONDS=1") {
 		t.Fatalf("expected .env to persist custom PLAN_MODE_WHITELIST and PLAN_MODE_TURN_IDLE_SECONDS, got:\n%s", string(envRaw))
 	}
 	promptFilePath := filepath.Join(cfg.State().ArtifactDir, core.PlanModePromptFileName)
@@ -2041,34 +2063,74 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		t.Fatalf("expected custom prompt persisted to %s, err=%v content=%q", promptFilePath, err, string(promptDisk))
 	}
 	instrNow := srv.Registry.GetInstructions()
-	if !strings.Contains(instrNow, "CUSTOM_PLAN_PROMPT_SENTINEL") || !strings.Contains(instrNow, "read_file, list_directory") || !strings.Contains(instrNow, "1 秒重锁") {
-		t.Fatalf("expected rendered custom Plan Mode prompt in GetInstructions(), got:\n%s", instrNow)
+	if !strings.Contains(instrNow, "Mandatory Plan Mode Gate Policy") || strings.Contains(instrNow, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected GetInstructions() to carry brief policy only (not dump custom violation prompt), got:\n%s", instrNow)
+	}
+	envCheck := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, sessCtx)
+	if envCheck.IsError || strings.Contains(envCheck.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected claude_env to omit custom violation prompt on normal flow, got: %+v", envCheck)
 	}
 
-	// 9. Wait > planModeTurnIdleSeconds (1s) to verify automatic single-turn re-lock between user turns!
+	// 9. Scenario 6 (EXPIRED): wait > planModeTurnIdleSeconds (1s) and verify /admin polling does NOT wipe EXPIRED state!
 	time.Sleep(1150 * time.Millisecond)
+	_ = srv.Registry.PlanGate().Summary(cfg.State())
 	relockedWrite := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "next-turn-blocked"}, sessCtx)
-	if !relockedWrite.IsError || !strings.Contains(relockedWrite.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
-		t.Fatalf("expected automatic turn-idle re-lock with custom prompt guidance, got: %+v", relockedWrite)
+	if !relockedWrite.IsError || !strings.Contains(relockedWrite.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") ||
+		!strings.Contains(relockedWrite.Content[0].Text, "state=EXPIRED") ||
+		!strings.Contains(relockedWrite.Content[0].Text, "wl=[claude_env, read_file, list_directory]") ||
+		!strings.Contains(relockedWrite.Content[0].Text, "idle=1s") {
+		t.Fatalf("expected automatic turn-idle re-lock with EXPIRED dynamic state prompt, got: %+v", relockedWrite)
 	}
 	if r := srv.Registry.CallTool("mockdoc__search_docs", map[string]any{"q": "after-remove"}, sessCtx); !r.IsError {
 		t.Fatalf("expected mockdoc__* to be blocked after removing it from planModeWhitelist")
 	}
 
-	// Verify enter_plan_mode returns rendered custom prompt too
-	enterCustom := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Check custom prompt in enter_plan_mode"}, sessCtx)
-	if enterCustom.IsError || !strings.Contains(enterCustom.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
-		t.Fatalf("expected enter_plan_mode to include custom planningInstructions, got: %+v", enterCustom)
+	// 10. Expand turn idle window to 30s and verify Option B (LOCKED_RESEARCHED: pre-enter research counted, no redundant re-read)
+	//     + step-skipping still blocked with dynamic custom prompt + compliant flow has ZERO custom prompt triggers!
+	cfg.UpdateState(func(cs *core.ConfigState) { cs.PlanModeTurnIdleSeconds = 30 })
+
+	// 10a. Research directly in LOCKED phase succeeds, then write_file and exit_plan_mode WITHOUT enter_plan_mode emit LOCKED_RESEARCHED
+	if r := srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx); r.IsError || strings.Contains(r.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected read_file in locked phase to succeed cleanly, got: %+v", r)
+	}
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "skip-enter-write"}, sessCtx); !r.IsError || !strings.Contains(r.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") || !strings.Contains(r.Content[0].Text, "LOCKED_RESEARCHED") {
+		t.Fatalf("expected write_file after research without enter_plan_mode to emit LOCKED_RESEARCHED, got: %+v", r)
+	}
+	if r := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Skip enter_plan_mode after reading file",
+		"findings":     "Read app.go while locked without calling enter_plan_mode",
+		"steps":        []any{"Try to unlock without calling enter_plan_mode first"},
+		"verification": "Verify rejection with custom prompt",
+	}, sessCtx); !r.IsError || !strings.Contains(r.Content[0].Text, "enter_plan_mode") || !strings.Contains(r.Content[0].Text, "LOCKED_RESEARCHED") {
+		t.Fatalf("expected exit_plan_mode without enter_plan_mode to emit LOCKED_RESEARCHED, got: %+v", r)
 	}
 
-	// 10. Manual admin reset + workspace_switch both re-lock active turns immediately
-	_ = srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx)
-	_ = srv.Registry.CallTool("exit_plan_mode", map[string]any{
-		"goal":         "Verify admin reset and workspace switch relock",
-		"findings":     "Checked app.go v2 content before testing admin reset",
-		"steps":        []any{"Unlock then reset via admin endpoint"},
-		"verification": "Attempt write_file after reset",
+	// 10b. Option B: calling enter_plan_mode preserves prior turn research (researchCallsSoFar >= 1) and does NOT trigger custom prompt
+	enterOptB := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Option B reuse prior research"}, sessCtx)
+	if enterOptB.IsError || strings.Contains(enterOptB.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") || strings.Contains(enterOptB.Content[0].Text, "planningInstructions") {
+		t.Fatalf("expected enter_plan_mode to stay silent without custom prompt or planningInstructions, got: %+v", enterOptB)
+	}
+	var enterOut struct {
+		ResearchCallsSoFar int `json:"researchCallsSoFar"`
+	}
+	_ = json.Unmarshal([]byte(enterOptB.Content[0].Text), &enterOut)
+	if enterOut.ResearchCallsSoFar < 1 {
+		t.Fatalf("expected Option B to preserve prior turn researchCallsSoFar >= 1, got %d (%s)", enterOut.ResearchCallsSoFar, enterOptB.Content[0].Text)
+	}
+	exitOptB := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Verify Option B auto-unlock without redundant re-read",
+		"findings":     "Already read app.go v2 content earlier in the same turn",
+		"steps":        []any{"Unlock and write updated helper.go cleanly"},
+		"verification": "Check write_file succeeds with zero prompt trigger",
 	}, sessCtx)
+	if exitOptB.IsError || !strings.Contains(exitOptB.Content[0].Text, `"phase":"unlocked"`) || strings.Contains(exitOptB.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected Option B exit_plan_mode to unlock silently, got: %+v", exitOptB)
+	}
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": extraFile, "content": "package app\nfunc Helper() int { return 3 }\n"}, sessCtx); r.IsError || strings.Contains(r.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected write_file after Option B unlock to succeed silently, got: %+v", r)
+	}
+
+	// 11. Manual admin reset -> full standard compliant flow (enter_plan_mode -> read_file -> exit_plan_mode -> write_file) triggers ZERO custom prompts
 	resetReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/plan-mode/reset", nil)
 	resetReq.Header.Set("X-Secret-Key", "plan-gate-secret")
 	resetRec := httptest.NewRecorder()
@@ -2076,26 +2138,37 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 	if resetRec.Code != http.StatusOK {
 		t.Fatalf("admin/plan-mode/reset failed: %d %s", resetRec.Code, resetRec.Body.String())
 	}
-	if r := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "relocked-by-admin"}, sessCtx); !r.IsError {
-		t.Fatalf("expected write_file to be re-locked after admin reset")
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "relocked-by-admin"}, sessCtx); !r.IsError || !strings.Contains(r.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected write_file to be re-locked with custom prompt after admin reset, got: %+v", r)
 	}
 
-	// Re-unlock with longer turn window (30s) then verify workspace_switch immediately re-locks
-	cfg.UpdateState(func(cs *core.ConfigState) { cs.PlanModeTurnIdleSeconds = 30 })
-	_ = srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Switch workspace check"}, sessCtx)
-	_ = srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx)
-	_ = srv.Registry.CallTool("exit_plan_mode", map[string]any{
-		"goal":         "Verify workspace switch relock behavior",
-		"findings":     "Checked app.go v2 content before switching directory",
-		"steps":        []any{"Switch workspace root and confirm relock works"},
-		"verification": "Attempt write_file after workspace_switch",
+	stdEnter := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Full standard compliant flow"}, sessCtx)
+	stdRead := srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx)
+	stdExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Verify full standard flow triggers zero custom prompts",
+		"findings":     "Checked app.go v2 content inside planning state",
+		"steps":        []any{"Update helper.go and then verify workspace_switch relock"},
+		"verification": "Assert zero custom prompt triggers and relock on workspace_switch",
 	}, sessCtx)
+	stdWrite := srv.Registry.CallTool("write_file", map[string]any{"path": extraFile, "content": "package app\nfunc Helper() int { return 4 }\n"}, sessCtx)
+	for label, res := range map[string]core.ToolResult{
+		"enter_plan_mode": stdEnter,
+		"read_file":       stdRead,
+		"exit_plan_mode":  stdExit,
+		"write_file":      stdWrite,
+	} {
+		if res.IsError || strings.Contains(res.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+			t.Fatalf("standard compliant step %s must succeed without triggering custom prompt, got: %+v", label, res)
+		}
+	}
+
+	// Verify workspace_switch immediately re-locks active turn
 	swRes := srv.Registry.CallTool("workspace_switch", map[string]any{"target_workspace_dir": otherDir}, sessCtx)
 	if swRes.IsError {
 		t.Fatalf("workspace_switch failed: %+v", swRes)
 	}
-	if r := srv.Registry.CallTool("write_file", map[string]any{"path": filepath.Join(otherDir, "new.txt"), "content": "nope"}, sessCtx); !r.IsError {
-		t.Fatalf("expected write_file to be re-locked after workspace_switch")
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": filepath.Join(otherDir, "new.txt"), "content": "nope"}, sessCtx); !r.IsError || !strings.Contains(r.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected write_file to be re-locked with custom prompt after workspace_switch, got: %+v", r)
 	}
 }
 
