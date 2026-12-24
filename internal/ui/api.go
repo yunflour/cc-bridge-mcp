@@ -397,6 +397,65 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+	case r.Method == http.MethodGet && p == "/api/ui/admin/tunnel/status":
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":         true,
+			"tunnel":     u.tunnel.Snapshot(),
+			"serverTime": time.Now().UTC().Format(time.RFC3339),
+		}, nil)
+
+	case r.Method == http.MethodGet && p == "/api/ui/admin/tunnel/events":
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "Streaming unsupported"}, nil)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+
+		ch, unsub := u.tunnel.Subscribe()
+		defer unsub()
+
+		writeSnap := func(snap core.TunnelSnapshot) error {
+			b, err := json.Marshal(snap)
+			if err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(w, "event: snapshot\ndata: %s\n\n", b); err != nil {
+				return err
+			}
+			flusher.Flush()
+			return nil
+		}
+
+		if err := writeSnap(u.tunnel.Snapshot()); err != nil {
+			return
+		}
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-u.closeCh:
+				return
+			case snap, open := <-ch:
+				if !open {
+					return
+				}
+				if err := writeSnap(snap); err != nil {
+					return
+				}
+			case <-ticker.C:
+				if _, err := fmt.Fprintf(w, "event: heartbeat\ndata: {\"timestamp\":%d}\n\n", time.Now().UnixMilli()); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}
+
 	case r.Method == http.MethodGet && p == "/api/ui/admin/state":
 		localScheme := "http"
 		if s.LocalHTTPS {
@@ -880,6 +939,11 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		u.tunnel.Stop()
 		_ = u.config.PersistToEnv()
 		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "tunnel": u.tunnel.Snapshot()}, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/tunnel/retry":
+		core.LogInfo("webui", "tunnel manual retry requested")
+		triggered := u.tunnel.RetryNow()
+		core.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "triggered": triggered, "tunnel": u.tunnel.Snapshot()}, nil)
 
 	case r.Method == http.MethodPost && p == "/api/ui/admin/service":
 		var req struct {

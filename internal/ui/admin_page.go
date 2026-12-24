@@ -650,6 +650,11 @@ tr:hover td{background:var(--surface-2)}
       </div>
     </header>
 
+    <div id="adminSyncLostBanner" style="display:none;padding:10px 18px;background:var(--err-bg);border-bottom:1px solid var(--err-border);color:var(--err);font-size:13px;line-height:1.5">
+      <strong id="adminSyncLostTitle">与管理服务的连接已中断</strong>
+      <span id="adminSyncLostDetail" style="margin-left:8px">正在尝试恢复连接，隧道当前状态未知。</span>
+    </div>
+
     <div class="mobile-nav" id="mobileNav">
       <button class="nav-btn active" data-sec="overview">概览</button>
       <button class="nav-btn" data-sec="tunnel">公网隧道</button>
@@ -786,6 +791,10 @@ tr:hover td{background:var(--surface-2)}
             </div>
             <div id="tunnelLocalHint" style="font-size:13.5px;color:var(--text-2);line-height:1.55">
               当前仅监听本机回环地址（127.0.0.1）。在下方选择任意隧道方式并点击「开启公网隧道」，即可获取 HTTPS 公网地址。
+            </div>
+            <div id="tunnelLiveMeta" style="display:none;margin-top:10px;padding:8px 10px;border-radius:var(--radius-sm);background:var(--surface-2);border:1px solid var(--border);font-size:12.5px;color:var(--text-2);display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <span id="tunnelLiveMetaText"></span>
+              <button type="button" class="btn sm primary" id="tunnelRetryNowBtn" style="display:none" onclick="retryTunnelNow()">立即重试</button>
             </div>
             <div id="tunnelDownloadWrap" style="display:none;margin-top:12px">
               <div style="height:6px;border-radius:999px;background:var(--border);overflow:hidden">
@@ -2328,7 +2337,20 @@ function renderOverview() {
   const localHint = document.getElementById('overviewLocalHint');
   if (localHint) localHint.style.display = isPublic ? 'none' : '';
   const tb = document.getElementById('navTunnelBadge');
-  if (d.tunnel?.status === 'connected') {
+  const tPhase = d.tunnel?.phase || d.tunnel?.status || 'stopped';
+  if (tunnelSync.adminDisconnected) {
+    tb.textContent = t('失联');
+    tb.style.background = 'var(--err-bg)';
+    tb.style.color = 'var(--err)';
+  } else if (tPhase === 'degraded') {
+    tb.textContent = t('检测中');
+    tb.style.background = 'var(--warn-bg)';
+    tb.style.color = 'var(--warn)';
+  } else if (tPhase === 'reconnecting' || tPhase === 'retry_wait') {
+    tb.textContent = t('重连中');
+    tb.style.background = 'var(--warn-bg)';
+    tb.style.color = 'var(--warn)';
+  } else if (d.tunnel?.status === 'connected') {
     tb.textContent = t('已连接');
     tb.style.background = 'var(--ok-bg)';
     tb.style.color = 'var(--ok)';
@@ -2383,14 +2405,44 @@ function renderTunnel() {
   const errBox = document.getElementById('tunnelErrorBox');
   const warnBox = document.getElementById('tunnelWarningBox');
 
-  if (t.status === 'connected' && t.publicUrl) {
+  const phase = t.phase || t.status || 'stopped';
+  const liveMeta = document.getElementById('tunnelLiveMeta');
+  const liveMetaText = document.getElementById('tunnelLiveMetaText');
+  const retryBtn = document.getElementById('tunnelRetryNowBtn');
+
+  if (tunnelSync.adminDisconnected) {
+    tag.textContent = window.t('状态未知（管理连接中断）');
+    tag.className = 'tag err';
+    sub.textContent = window.t('无法连接管理服务，正在尝试恢复同步...');
+    connBox.style.display = 'none';
+    localHint.style.display = 'none';
+  } else if (phase === 'degraded') {
+    tag.textContent = t.consecutiveProbeFailures >= 2 ? window.t('连接异常，正在确认') : window.t('连接异常，正在检测');
+    tag.className = 'tag warn';
+    sub.textContent = window.t('当前通道：{0}（健康检查异常）', t.resolvedProvider || t.mode);
+    connBox.style.display = t.publicUrl ? '' : 'none';
+    localHint.style.display = t.publicUrl ? 'none' : '';
+    if (t.publicUrl) document.getElementById('tunnelPublicUrl').textContent = t.publicUrl;
+  } else if (phase === 'reconnecting') {
+    tag.textContent = window.t('正在恢复连接...');
+    tag.className = 'tag warn';
+    sub.textContent = window.t('正在自动重连：{0}（第 {1} 次）', t.resolvedProvider || t.mode, t.retryAttempt || 1);
+    connBox.style.display = 'none';
+    localHint.style.display = '';
+  } else if (phase === 'retry_wait') {
+    tag.textContent = window.t('等待自动重试');
+    tag.className = 'tag warn';
+    sub.textContent = window.t('通道 {0} 已排期自动重连（第 {1} 次）', t.resolvedProvider || t.mode, t.retryAttempt || 1);
+    connBox.style.display = 'none';
+    localHint.style.display = '';
+  } else if (t.status === 'connected' && t.publicUrl) {
     tag.textContent = window.t('公网已连接');
     tag.className = 'tag ok';
     sub.textContent = window.t('当前通道：{0}', t.resolvedProvider || t.mode);
     connBox.style.display = '';
     localHint.style.display = 'none';
     document.getElementById('tunnelPublicUrl').textContent = t.publicUrl;
-  } else if (t.status === 'connecting') {
+  } else if (t.status === 'connecting' || phase === 'starting') {
     tag.textContent = window.t('连接中...');
     tag.className = 'tag warn';
     sub.textContent = window.t('正在建立通道：{0}', t.resolvedProvider || t.mode);
@@ -2408,6 +2460,33 @@ function renderTunnel() {
     sub.textContent = window.t('未启用公网穿透');
     connBox.style.display = 'none';
     localHint.style.display = '';
+  }
+
+  if (liveMeta && liveMetaText && retryBtn) {
+    const metaParts = [];
+    if (phase === 'retry_wait' && t.nextRetryAt) {
+      const remSec = Math.max(0, Math.ceil((new Date(t.nextRetryAt).getTime() - Date.now()) / 1000));
+      metaParts.push(window.t('第 {0} 次自动重连，预计 {1}s 后重试', t.retryAttempt || 1, remSec));
+    } else if (phase === 'reconnecting') {
+      metaParts.push(window.t('正在执行第 {0} 次自动重连...', t.retryAttempt || 1));
+    }
+    if (t.failureReason) {
+      metaParts.push(window.t('原因：{0}', t.failureReason));
+    }
+    if (t.lastHealthyAt) {
+      metaParts.push(window.t('最近健康：{0}', formatTime(t.lastHealthyAt)));
+    }
+    if (tunnelSync.degradedPolling && !tunnelSync.adminDisconnected) {
+      metaParts.push(window.t('实时推送降级轮询中'));
+    }
+    const showRetry = !tunnelSync.adminDisconnected && (phase === 'retry_wait' || phase === 'error' || phase === 'degraded') && t.mode && t.mode !== 'local';
+    if (metaParts.length > 0 || showRetry) {
+      liveMeta.style.display = 'flex';
+      liveMetaText.textContent = metaParts.join(' · ');
+      retryBtn.style.display = showRetry ? '' : 'none';
+    } else {
+      liveMeta.style.display = 'none';
+    }
   }
 
   if (t.lastError) {
@@ -3733,12 +3812,373 @@ function closeAdminPresence() {
   try { adminPresenceES.close(); } catch (_) {}
   adminPresenceES = null;
 }
-window.addEventListener('pagehide', closeAdminPresence);
-window.addEventListener('beforeunload', closeAdminPresence);
+
+const tunnelSync = {
+  es: null,
+  lastMsgAt: 0,
+  lastSyncAt: 0,
+  lastInstanceId: '',
+  lastRevision: 0,
+  watchdogTimer: null,
+  pollTimer: null,
+  reconnectTimer: null,
+  countdownTimer: null,
+  pollInFlight: false,
+  adminDisconnected: false
+};
+
+function formatSyncTime(ts) {
+  if (!ts) return '-';
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch (_) {
+    return '-';
+  }
+}
+
+function setAdminDisconnected(disconnected, detail) {
+  tunnelSync.adminDisconnected = !!disconnected;
+  const banner = document.getElementById('adminSyncLostBanner');
+  const detailEl = document.getElementById('adminSyncLostDetail');
+  const pill = document.getElementById('serverStatusPill');
+  const pillText = document.getElementById('serverStatusText');
+  if (disconnected) {
+    if (banner) banner.classList.add('show');
+    if (detailEl) {
+      const lastStr = tunnelSync.lastSyncAt ? t('最后同步时间：{0}。', formatSyncTime(tunnelSync.lastSyncAt)) : '';
+      detailEl.textContent = (detail ? detail + ' ' : '') + lastStr + t('如果当前通过公网隧道访问管理页，隧道可能正在自动重连，系统每 10 秒自动探测恢复。');
+    }
+    if (pill && !state.clientStopped) pill.classList.add('offline');
+    if (pillText && !state.clientStopped) pillText.textContent = t('连接已中断');
+    const navBadge = document.getElementById('navTunnelBadge');
+    if (navBadge) {
+      navBadge.className = 'badge err';
+      navBadge.textContent = t('连接中断');
+    }
+    const statusTag = document.getElementById('tunnelStatusTag');
+    if (statusTag) {
+      statusTag.className = 'tag err';
+      statusTag.textContent = t('状态未知（与管理服务失联）');
+    }
+  } else {
+    if (banner) banner.classList.remove('show');
+    if (pill && !state.clientStopped) pill.classList.remove('offline');
+    if (pillText && !state.clientStopped) pillText.textContent = t('运行中');
+  }
+}
+
+function updateTunnelCountdown() {
+  const tu = state.data?.tunnel;
+  if (!tu || tu.phase !== 'retry_wait' || !tu.nextRetryAt || tunnelSync.adminDisconnected) {
+    if (tunnelSync.countdownTimer) {
+      clearInterval(tunnelSync.countdownTimer);
+      tunnelSync.countdownTimer = null;
+    }
+    return;
+  }
+  const metaText = document.getElementById('tunnelLiveMetaText');
+  if (!metaText) return;
+  const sec = Math.max(0, Math.ceil((new Date(tu.nextRetryAt).getTime() - Date.now()) / 1000));
+  const parts = [];
+  if (tu.failureReason) parts.push(t('故障原因: {0}', tu.failureReason));
+  if (tu.retryAttempt > 0) parts.push(t('重试次数: {0}', tu.retryAttempt));
+  parts.push(t('下次重试: {0}s 后', sec));
+  if (tu.lastHealthyAt) parts.push(t('最后健康: {0}', formatTime(tu.lastHealthyAt)));
+  metaText.textContent = parts.join(' · ');
+}
+
+function renderTunnelStatusOnly() {
+  if (!state.data) return;
+  const tu = state.data.tunnel || {};
+  const phase = tu.phase || tu.status || 'stopped';
+  const navBadge = document.getElementById('navTunnelBadge');
+  if (navBadge) {
+    const phaseMap = {
+      connected: ['ok', '已连接'],
+      degraded: ['warn', '探测异常'],
+      reconnecting: ['warn', '重连中'],
+      retry_wait: ['warn', '等待重试'],
+      starting: ['warn', '连接中'],
+      error: ['err', '异常'],
+      stopped: ['', '未开启']
+    };
+    const pm = phaseMap[phase] || ['', '未开启'];
+    navBadge.className = 'badge' + (pm[0] ? ' ' + pm[0] : '');
+    navBadge.textContent = t(pm[1]);
+  }
+  const stTag = document.getElementById('tunnelStatusTag');
+  if (stTag) {
+    const tagMap = {
+      connected: ['ok', '已连接'],
+      degraded: ['warn', '公网探测异常'],
+      reconnecting: ['warn', '自动重连中...'],
+      retry_wait: ['warn', '等待自动重试'],
+      starting: ['warn', '正在建立隧道...'],
+      error: ['err', '连接失败'],
+      stopped: ['', '未开启']
+    };
+    const tm = tagMap[phase] || ['', '未开启'];
+    stTag.className = 'tag' + (tm[0] ? ' ' + tm[0] : '');
+    stTag.textContent = t(tm[1]);
+  }
+  const provSub = document.getElementById('tunnelProviderSub');
+  if (provSub && tu.provider) {
+    provSub.textContent = t('当前模式：{0} · 通道：{1}', tu.mode || 'none', tu.provider);
+  }
+  const connBox = document.getElementById('tunnelConnectedBox');
+  const pubEl = document.getElementById('tunnelPublicUrl');
+  const localHint = document.getElementById('tunnelLocalHint');
+  if (tu.publicUrl && (tu.status === 'connected' || phase === 'connected' || phase === 'degraded')) {
+    if (connBox) connBox.style.display = '';
+    if (pubEl) pubEl.textContent = tu.publicUrl + '/mcp';
+    if (localHint) localHint.style.display = 'none';
+  } else {
+    if (connBox) connBox.style.display = 'none';
+    if (localHint) localHint.style.display = '';
+  }
+  const metaWrap = document.getElementById('tunnelLiveMeta');
+  const metaText = document.getElementById('tunnelLiveMetaText');
+  const retryBtn = document.getElementById('tunnelRetryNowBtn');
+  if (metaWrap && metaText) {
+    const parts = [];
+    if (tu.failureReason) parts.push(t('故障原因: {0}', tu.failureReason));
+    if (tu.consecutiveProbeFailures > 0) parts.push(t('连续探测失败: {0} 次', tu.consecutiveProbeFailures));
+    if (tu.retryAttempt > 0) parts.push(t('重试次数: {0}', tu.retryAttempt));
+    if (tu.nextRetryAt) {
+      const sec = Math.max(0, Math.ceil((new Date(tu.nextRetryAt).getTime() - Date.now()) / 1000));
+      parts.push(t('下次重试: {0}s 后', sec));
+    }
+    if (tu.lastHealthyAt) parts.push(t('最后健康: {0}', formatTime(tu.lastHealthyAt)));
+    if (parts.length) {
+      metaWrap.style.display = '';
+      metaText.textContent = parts.join(' · ');
+    } else {
+      metaWrap.style.display = 'none';
+    }
+    if (retryBtn) {
+      const showRetry = phase === 'degraded' || phase === 'retry_wait' || phase === 'error';
+      retryBtn.style.display = showRetry ? '' : 'none';
+    }
+  }
+  const errBox = document.getElementById('tunnelErrorBox');
+  if (errBox) {
+    if (tu.lastError) {
+      errBox.style.display = '';
+      errBox.textContent = tu.lastError;
+    } else {
+      errBox.style.display = 'none';
+    }
+  }
+  const warnBox = document.getElementById('tunnelWarningBox');
+  if (warnBox) {
+    if (tu.warning) {
+      warnBox.style.display = '';
+      warnBox.textContent = tu.warning;
+    } else {
+      warnBox.style.display = 'none';
+    }
+  }
+  if (phase === 'retry_wait' && tu.nextRetryAt) {
+    if (!tunnelSync.countdownTimer) {
+      tunnelSync.countdownTimer = setInterval(updateTunnelCountdown, 1000);
+    }
+  } else if (tunnelSync.countdownTimer) {
+    clearInterval(tunnelSync.countdownTimer);
+    tunnelSync.countdownTimer = null;
+  }
+}
+
+function applyTunnelSnapshot(snap, opts) {
+  if (!snap || typeof snap !== 'object') return false;
+  const inst = String(snap.instanceId || '');
+  const rev = Number(snap.revision || 0);
+  if (inst && tunnelSync.lastInstanceId && inst !== tunnelSync.lastInstanceId) {
+    tunnelSync.lastInstanceId = inst;
+    tunnelSync.lastRevision = rev;
+  } else {
+    if (rev > 0 && tunnelSync.lastRevision > 0 && rev < tunnelSync.lastRevision) {
+      return false;
+    }
+    if (inst) tunnelSync.lastInstanceId = inst;
+    if (rev > 0) tunnelSync.lastRevision = rev;
+  }
+  tunnelSync.lastSyncAt = Date.now();
+  if (tunnelSync.adminDisconnected) {
+    setAdminDisconnected(false);
+  }
+  if (state.data) {
+    const prevUrl = state.data.tunnel?.publicUrl || '';
+    state.data.tunnel = snap;
+    if (snap.publicUrl && snap.publicUrl !== prevUrl) {
+      state.data.publicUrl = snap.publicUrl;
+      if (state.data.secretKey) {
+        state.data.mcpUrl = snap.publicUrl.replace(/\/+$/, '') + '/mcp?key=' + encodeURIComponent(state.data.secretKey);
+      }
+      const mcpEl = document.getElementById('mcpUrlText');
+      if (mcpEl) mcpEl.textContent = state.revealed ? state.data.mcpUrl : maskUrl(state.data.mcpUrl);
+      const snipEl = document.getElementById('snippetCode');
+      if (snipEl) snipEl.textContent = buildSnippet(state.snippet);
+    }
+    if (!opts || !opts.skipRender) {
+      renderTunnelStatusOnly();
+    }
+  }
+  return true;
+}
+
+async function pollTunnelStatusOnce() {
+  if (state.clientStopped || tunnelSync.pollInFlight) return;
+  tunnelSync.pollInFlight = true;
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+  try {
+    const res = await fetch('/api/ui/admin/tunnel/status', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        location.href = '/login';
+        return;
+      }
+      throw new Error('HTTP ' + res.status);
+    }
+    const payload = await res.json();
+    applyTunnelSnapshot(payload && payload.tunnel ? payload.tunnel : payload);
+  } catch (_) {
+    if (!state.clientStopped) {
+      setAdminDisconnected(true);
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    tunnelSync.pollInFlight = false;
+  }
+}
+
+function startTunnelFallbackPoll() {
+  if (state.clientStopped || tunnelSync.pollTimer) return;
+  pollTunnelStatusOnce();
+  tunnelSync.pollTimer = setInterval(pollTunnelStatusOnce, 10000);
+}
+
+function stopTunnelFallbackPoll() {
+  if (!tunnelSync.pollTimer) return;
+  clearInterval(tunnelSync.pollTimer);
+  tunnelSync.pollTimer = null;
+}
+
+function connectTunnelSync() {
+  if (state.clientStopped || tunnelSync.es || typeof EventSource === 'undefined') return;
+  if (tunnelSync.reconnectTimer) {
+    clearTimeout(tunnelSync.reconnectTimer);
+    tunnelSync.reconnectTimer = null;
+  }
+  try {
+    const es = new EventSource('/api/ui/admin/tunnel/events');
+    tunnelSync.es = es;
+    tunnelSync.lastMsgAt = Date.now();
+    const markAlive = () => {
+      tunnelSync.lastMsgAt = Date.now();
+      stopTunnelFallbackPoll();
+      if (tunnelSync.adminDisconnected) {
+        setAdminDisconnected(false);
+        pollTunnelStatusOnce();
+      }
+    };
+    es.addEventListener('snapshot', (ev) => {
+      markAlive();
+      try {
+        const snap = JSON.parse(ev.data);
+        applyTunnelSnapshot(snap);
+      } catch (_) {}
+    });
+    es.addEventListener('heartbeat', () => {
+      markAlive();
+    });
+    es.onerror = () => {
+      if (state.clientStopped) {
+        closeTunnelSync();
+        return;
+      }
+      startTunnelFallbackPoll();
+      if (es.readyState === EventSource.CLOSED) {
+        try { es.close(); } catch (_) {}
+        if (tunnelSync.es === es) tunnelSync.es = null;
+        if (!tunnelSync.reconnectTimer) {
+          tunnelSync.reconnectTimer = setTimeout(() => {
+            tunnelSync.reconnectTimer = null;
+            connectTunnelSync();
+          }, 5000);
+        }
+      }
+    };
+    if (!tunnelSync.watchdogTimer) {
+      tunnelSync.watchdogTimer = setInterval(() => {
+        if (state.clientStopped) {
+          closeTunnelSync();
+          return;
+        }
+        if (tunnelSync.lastMsgAt > 0 && Date.now() - tunnelSync.lastMsgAt > 45000) {
+          startTunnelFallbackPoll();
+        }
+      }, 5000);
+    }
+  } catch (_) {
+    startTunnelFallbackPoll();
+  }
+}
+
+function closeTunnelSync() {
+  if (tunnelSync.es) {
+    try { tunnelSync.es.close(); } catch (_) {}
+    tunnelSync.es = null;
+  }
+  if (tunnelSync.watchdogTimer) {
+    clearInterval(tunnelSync.watchdogTimer);
+    tunnelSync.watchdogTimer = null;
+  }
+  stopTunnelFallbackPoll();
+  if (tunnelSync.reconnectTimer) {
+    clearTimeout(tunnelSync.reconnectTimer);
+    tunnelSync.reconnectTimer = null;
+  }
+  if (tunnelSync.countdownTimer) {
+    clearInterval(tunnelSync.countdownTimer);
+    tunnelSync.countdownTimer = null;
+  }
+}
+
+async function retryTunnelNow() {
+  const btn = document.getElementById('tunnelRetryNowBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/ui/admin/tunnel/retry', { method: 'POST' });
+    if (res && res.tunnel) applyTunnelSnapshot(res.tunnel);
+    toast('已触发隧道立即重连');
+  } catch (err) {
+    toast(err.message || '触发重连失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !state.clientStopped) {
+    pollTunnelStatusOnce();
+    if (!tunnelSync.es || tunnelSync.es.readyState === EventSource.CLOSED) {
+      connectTunnelSync();
+    }
+  }
+});
+
+window.addEventListener('pagehide', () => { closeAdminPresence(); closeTunnelSync(); });
+window.addEventListener('beforeunload', () => { closeAdminPresence(); closeTunnelSync(); });
 
 function markClientStopped() {
   state.clientStopped = true;
   closeAdminPresence();
+  closeTunnelSync();
   clearInterval(state.autoTimer);
   clearTimeout(state.slowTimer);
   const pill = document.getElementById('serverStatusPill');
@@ -3862,7 +4302,9 @@ async function loadAll(showToast) {
     const data = await api('/api/ui/admin/state');
     if (!data) return;
     connectAdminPresence();
+    connectTunnelSync();
     state.data = data;
+    if (data.tunnel) applyTunnelSnapshot(data.tunnel, { skipRender: true });
     state.uptimeBase = Number(data.uptimeSeconds || 0);
     state.uptimeFetchedAt = Date.now();
     renderOverview();

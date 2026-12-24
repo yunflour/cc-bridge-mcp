@@ -3,6 +3,8 @@ package core
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -52,60 +54,100 @@ type TunnelProviderInfo struct {
 
 // TunnelSnapshot represents the live state of the tunnel manager for UI/CLI inspection.
 type TunnelSnapshot struct {
-	Status           string               `json:"status"` // "local", "connecting", "connected", "error"
-	Mode             string               `json:"mode"`
-	ResolvedProvider string               `json:"resolvedProvider,omitempty"`
-	PublicURL        string               `json:"publicUrl,omitempty"`
-	PublicMcpURL     string               `json:"publicMcpUrl,omitempty"`
-	LastError        string               `json:"lastError,omitempty"`
-	Warning          string               `json:"warning,omitempty"`
-	StartedAt        string               `json:"startedAt,omitempty"`
-	CFHostname       string               `json:"cfHostname,omitempty"`
-	FRPServer        string               `json:"frpServer,omitempty"`
-	FRPPort          int                  `json:"frpPort,omitempty"`
-	FRPDomain        string               `json:"frpDomain,omitempty"`
-	TSHostname       string               `json:"tsHostname,omitempty"`
-	P2PPort          int                  `json:"p2pPort,omitempty"`
-	P2PSignalURL     string               `json:"p2pSignalUrl,omitempty"`
-	P2PSTUNServers   string               `json:"p2pStunServers,omitempty"`
-	P2PUPnP          bool                 `json:"p2pUpnp"`
-	P2PExternalHost  string               `json:"p2pExternalHost,omitempty"`
-	P2PExternalPort  int                  `json:"p2pExternalPort,omitempty"`
-	P2P              *p2p.HostSnapshot    `json:"p2p,omitempty"`
-	HasCFToken       bool                 `json:"hasCfToken"`
-	HasFRPToken      bool                 `json:"hasFrpToken"`
-	HasTSAuthKey     bool                 `json:"hasTsAuthKey"`
-	Download         *DownloadProgress    `json:"download,omitempty"`
-	Providers        []TunnelProviderInfo `json:"providers"`
+	Status                   string               `json:"status"` // "local", "connecting", "connected", "error"
+	Phase                    string               `json:"phase,omitempty"`
+	DesiredRunning           bool                 `json:"desiredRunning"`
+	Mode                     string               `json:"mode"`
+	ResolvedProvider         string               `json:"resolvedProvider,omitempty"`
+	PublicURL                string               `json:"publicUrl,omitempty"`
+	PublicMcpURL             string               `json:"publicMcpUrl,omitempty"`
+	LastError                string               `json:"lastError,omitempty"`
+	FailureReason            string               `json:"failureReason,omitempty"`
+	Warning                  string               `json:"warning,omitempty"`
+	StartedAt                string               `json:"startedAt,omitempty"`
+	LastHealthCheckAt        string               `json:"lastHealthCheckAt,omitempty"`
+	LastHealthyAt            string               `json:"lastHealthyAt,omitempty"`
+	ConsecutiveProbeFailures int                  `json:"consecutiveProbeFailures,omitempty"`
+	RetryAttempt             int                  `json:"retryAttempt,omitempty"`
+	NextRetryAt              string               `json:"nextRetryAt,omitempty"`
+	Revision                 uint64               `json:"revision"`
+	InstanceID               string               `json:"instanceId,omitempty"`
+	CFHostname               string               `json:"cfHostname,omitempty"`
+	FRPServer                string               `json:"frpServer,omitempty"`
+	FRPPort                  int                  `json:"frpPort,omitempty"`
+	FRPDomain                string               `json:"frpDomain,omitempty"`
+	TSHostname               string               `json:"tsHostname,omitempty"`
+	P2PPort                  int                  `json:"p2pPort,omitempty"`
+	P2PSignalURL             string               `json:"p2pSignalUrl,omitempty"`
+	P2PSTUNServers           string               `json:"p2pStunServers,omitempty"`
+	P2PUPnP                  bool                 `json:"p2pUpnp"`
+	P2PExternalHost          string               `json:"p2pExternalHost,omitempty"`
+	P2PExternalPort          int                  `json:"p2pExternalPort,omitempty"`
+	P2P                      *p2p.HostSnapshot    `json:"p2p,omitempty"`
+	HasCFToken               bool                 `json:"hasCfToken"`
+	HasFRPToken              bool                 `json:"hasFrpToken"`
+	HasTSAuthKey             bool                 `json:"hasTsAuthKey"`
+	Download                 *DownloadProgress    `json:"download,omitempty"`
+	Providers                []TunnelProviderInfo `json:"providers"`
 }
 
 // TunnelManager manages the lifecycle of a live public tunnel process and syncs RuntimeConfig.
 type TunnelManager struct {
 	config *RuntimeConfig
 
-	mu               sync.Mutex
-	gen              uint64
-	cmd              *exec.Cmd
-	builtinSSH       *builtinSSHTunnel
-	p2pHost          *p2p.Host
-	cancel           context.CancelFunc
-	releaseChild     func()
-	status           string
-	mode             string
-	resolvedProvider string
-	publicURL        string
-	lastError        string
-	warning          string
-	download         *DownloadProgress
-	startedAt        time.Time
-	opts             TunnelOptions
-	parentCtx        context.Context
-	autoRecoverable  bool
-	retryAttempt     int
-	retryTimer       *time.Timer
-	certReadyCh      chan struct{}
-	cfStorm          *cfCancelStormTracker
-	onStateChange    func(TunnelSnapshot)
+	mu                       sync.Mutex
+	gen                      uint64
+	cmd                      *exec.Cmd
+	builtinSSH               *builtinSSHTunnel
+	p2pHost                  *p2p.Host
+	cancel                   context.CancelFunc
+	releaseChild             func()
+	status                   string
+	phase                    string
+	desiredRunning           bool
+	mode                     string
+	resolvedProvider         string
+	publicURL                string
+	lastError                string
+	failureReason            string
+	warning                  string
+	download                 *DownloadProgress
+	startedAt                time.Time
+	lastHealthCheckAt        time.Time
+	lastHealthyAt            time.Time
+	consecutiveProbeFailures int
+	opts                     TunnelOptions
+	parentCtx                context.Context
+	autoRecoverable          bool
+	retryAttempt             int
+	retryTimer               *time.Timer
+	nextRetryAt              time.Time
+	recoveryInFlight         bool
+	recoverySeq              uint64
+	watchdogCancel           context.CancelFunc
+	stableTimer              *time.Timer
+	revision                 uint64
+	instanceID               string
+	certReadyCh              chan struct{}
+	cfStorm                  *cfCancelStormTracker
+	onStateChange            func(TunnelSnapshot)
+
+	subMu       sync.Mutex
+	nextSubID   uint64
+	subscribers map[uint64]chan TunnelSnapshot
+
+	// Tunable watchdog/recovery parameters & injectable hooks for testing.
+	watchdogInterval      time.Duration
+	watchdogProbeTimeout  time.Duration
+	watchdogRetryInterval time.Duration
+	watchdogFailThreshold int
+	stableWindow          time.Duration
+	wakeJumpThreshold     time.Duration
+	probePublicFn         func(ctx context.Context, publicURL string) (*HealthProbeResult, error)
+	probeLocalFn          func(ctx context.Context, port int) (*HealthProbeResult, error)
+	probeNetworkFn        func(ctx context.Context) bool
+	startRecoveryFn       func(parent context.Context, opts TunnelOptions) (TunnelSnapshot, error)
+	nowWallFn             func() time.Time
 }
 
 var (
@@ -206,21 +248,35 @@ func NewTunnelManager(cfg *RuntimeConfig) *TunnelManager {
 		mode = "local"
 	}
 	status := "local"
+	phase := "stopped"
 	pubBase := ""
 	if st.PublicMcpURL != "" {
 		status = "connected"
+		phase = "connected"
 		pubBase = strings.TrimSuffix(st.PublicMcpURL, st.McpPath)
 	}
 	frpPort := st.FRPServerPort
 	if frpPort <= 0 {
 		frpPort = 7000
 	}
+	var instBytes [8]byte
+	_, _ = rand.Read(instBytes[:])
 	return &TunnelManager{
-		config:    cfg,
-		status:    status,
-		mode:      mode,
-		cfStorm:   newCFCancelStormTracker(),
-		publicURL: pubBase,
+		config:                cfg,
+		status:                status,
+		phase:                 phase,
+		mode:                  mode,
+		revision:              1,
+		instanceID:            hex.EncodeToString(instBytes[:]),
+		cfStorm:               newCFCancelStormTracker(),
+		publicURL:             pubBase,
+		subscribers:           make(map[uint64]chan TunnelSnapshot),
+		watchdogInterval:      15 * time.Second,
+		watchdogProbeTimeout:  5 * time.Second,
+		watchdogRetryInterval: 3 * time.Second,
+		watchdogFailThreshold: 3,
+		stableWindow:          60 * time.Second,
+		wakeJumpThreshold:     15 * time.Second,
 		opts: TunnelOptions{
 			Mode:       mode,
 			CFToken:    st.CFTunnelToken,
@@ -696,12 +752,14 @@ func (m *TunnelManager) SetOnStateChange(fn func(TunnelSnapshot)) {
 }
 
 func (m *TunnelManager) notifyStateChange() {
+	snap := m.Snapshot()
 	m.mu.Lock()
 	fn := m.onStateChange
 	m.mu.Unlock()
 	if fn != nil {
-		fn(m.Snapshot())
+		fn(snap)
 	}
+	m.broadcastSnapshot(snap)
 }
 
 // Snapshot returns the current live tunnel status and provider availability.
@@ -712,6 +770,31 @@ func (m *TunnelManager) Snapshot() TunnelSnapshot {
 	started := ""
 	if !m.startedAt.IsZero() && m.status == "connected" {
 		started = m.startedAt.UTC().Format(time.RFC3339)
+	}
+	lastCheck := ""
+	if !m.lastHealthCheckAt.IsZero() {
+		lastCheck = m.lastHealthCheckAt.UTC().Format(time.RFC3339)
+	}
+	lastHealthy := ""
+	if !m.lastHealthyAt.IsZero() {
+		lastHealthy = m.lastHealthyAt.UTC().Format(time.RFC3339)
+	}
+	nextRetry := ""
+	if !m.nextRetryAt.IsZero() && m.phase == "retry_wait" {
+		nextRetry = m.nextRetryAt.UTC().Format(time.RFC3339)
+	}
+	phase := m.phase
+	if phase == "" {
+		switch m.status {
+		case "connected":
+			phase = "connected"
+		case "connecting":
+			phase = "starting"
+		case "error":
+			phase = "error"
+		default:
+			phase = "stopped"
+		}
 	}
 	var dlCopy *DownloadProgress
 	if m.download != nil {
@@ -724,31 +807,41 @@ func (m *TunnelManager) Snapshot() TunnelSnapshot {
 		p2pSnap = &s
 	}
 	return TunnelSnapshot{
-		Status:           m.status,
-		Mode:             m.mode,
-		ResolvedProvider: m.resolvedProvider,
-		PublicURL:        m.publicURL,
-		PublicMcpURL:     st.PublicMcpURL,
-		LastError:        m.lastError,
-		Warning:          m.warning,
-		StartedAt:        started,
-		CFHostname:       m.opts.CFHostname,
-		FRPServer:        m.opts.FRPServer,
-		FRPPort:          m.opts.FRPPort,
-		FRPDomain:        m.opts.FRPDomain,
-		TSHostname:       m.opts.TSHostname,
-		P2PPort:          m.opts.P2PPort,
-		P2PSignalURL:     m.opts.P2PSignalURL,
-		P2PSTUNServers:   m.opts.P2PSTUNServers,
-		P2PUPnP:          m.opts.P2PUPnP,
-		P2PExternalHost:  m.opts.P2PExternalHost,
-		P2PExternalPort:  m.opts.P2PExternalPort,
-		P2P:              p2pSnap,
-		HasCFToken:       m.opts.CFToken != "",
-		HasFRPToken:      m.opts.FRPToken != "",
-		HasTSAuthKey:     m.opts.TSAuthKey != "",
-		Download:         dlCopy,
-		Providers:        DetectTunnelProviders(st.ArtifactDir),
+		Status:                   m.status,
+		Phase:                    phase,
+		DesiredRunning:           m.desiredRunning,
+		Mode:                     m.mode,
+		ResolvedProvider:         m.resolvedProvider,
+		PublicURL:                m.publicURL,
+		PublicMcpURL:             st.PublicMcpURL,
+		LastError:                m.lastError,
+		FailureReason:            m.failureReason,
+		Warning:                  m.warning,
+		StartedAt:                started,
+		LastHealthCheckAt:        lastCheck,
+		LastHealthyAt:            lastHealthy,
+		ConsecutiveProbeFailures: m.consecutiveProbeFailures,
+		RetryAttempt:             m.retryAttempt,
+		NextRetryAt:              nextRetry,
+		Revision:                 m.revision,
+		InstanceID:               m.instanceID,
+		CFHostname:               m.opts.CFHostname,
+		FRPServer:                m.opts.FRPServer,
+		FRPPort:                  m.opts.FRPPort,
+		FRPDomain:                m.opts.FRPDomain,
+		TSHostname:               m.opts.TSHostname,
+		P2PPort:                  m.opts.P2PPort,
+		P2PSignalURL:             m.opts.P2PSignalURL,
+		P2PSTUNServers:           m.opts.P2PSTUNServers,
+		P2PUPnP:                  m.opts.P2PUPnP,
+		P2PExternalHost:          m.opts.P2PExternalHost,
+		P2PExternalPort:          m.opts.P2PExternalPort,
+		P2P:                      p2pSnap,
+		HasCFToken:               m.opts.CFToken != "",
+		HasFRPToken:              m.opts.FRPToken != "",
+		HasTSAuthKey:             m.opts.TSAuthKey != "",
+		Download:                 dlCopy,
+		Providers:                DetectTunnelProviders(st.ArtifactDir),
 	}
 }
 
@@ -763,24 +856,34 @@ func (m *TunnelManager) setDownloadProgress(p *DownloadProgress) {
 	m.mu.Unlock()
 }
 
-// Stop terminates any running tunnel process and switches back to local mode.
+// Stop terminates any running tunnel process, cancels all recovery tasks, and switches back to local mode.
 func (m *TunnelManager) Stop() {
 	m.mu.Lock()
 	prevStatus := m.status
 	prevMode := m.mode
 	prevProvider := m.resolvedProvider
+	prevPhase := m.phase
+	m.desiredRunning = false
 	m.autoRecoverable = false
+	m.recoveryInFlight = false
 	m.retryAttempt = 0
-	m.stopLocked()
+	m.stopRetryTimerLocked()
+	cleanup := m.detachProviderLocked()
 	m.status = "local"
+	m.phase = "stopped"
 	m.mode = "local"
 	m.resolvedProvider = ""
 	m.publicURL = ""
 	m.lastError = ""
+	m.failureReason = ""
 	m.warning = ""
+	m.consecutiveProbeFailures = 0
 	m.download = nil
 	m.startedAt = time.Time{}
+	m.revision++
 	m.mu.Unlock()
+
+	cleanup()
 
 	m.config.UpdateState(func(cs *ConfigState) {
 		cs.ConnectionMode = "local"
@@ -788,7 +891,7 @@ func (m *TunnelManager) Stop() {
 		cs.QuickTunnel = false
 		cs.PublicMcpURL = ""
 	})
-	if prevStatus != "local" || (prevMode != "" && prevMode != "local") {
+	if prevStatus != "local" || prevPhase != "stopped" || (prevMode != "" && prevMode != "local") {
 		LogInfo("tunnel", "stopped (previous mode=%s provider=%s), switched to local mode", prevMode, prevProvider)
 		m.notifyStateChange()
 	}
@@ -847,58 +950,46 @@ func tunnelRetryDelay(attempt int) time.Duration {
 // scheduleRecoveryLocked schedules an automatic reconnect attempt when the
 // tunnel exits unexpectedly. Caller must hold m.mu.
 func (m *TunnelManager) scheduleRecoveryLocked() {
-	if m.status == "local" || m.mode == "" || m.mode == "local" {
+	if !m.desiredRunning || m.status == "local" || m.mode == "" || m.mode == "local" {
 		return
 	}
 	if m.parentCtx != nil && m.parentCtx.Err() != nil {
 		return
 	}
+	if m.recoveryInFlight {
+		return
+	}
 	m.autoRecoverable = true
-	delay := tunnelRetryDelay(m.retryAttempt)
+	delay := tunnelRetryDelayWithJitter(m.retryAttempt)
+	if delay == 0 {
+		delay = tunnelRetryDelay(0)
+	}
 	m.retryAttempt++
+	m.stopRetryTimerLocked()
+	seq := m.recoverySeq
+	m.phase = "retry_wait"
+	m.nextRetryAt = time.Now().UTC().Add(delay)
+	m.revision++
 	LogWarn("tunnel", "scheduling auto-reconnect for mode=%s in %s (attempt %d)", m.mode, delay, m.retryAttempt)
-	if m.retryTimer != nil {
-		m.retryTimer.Stop()
-	}
-	opts := m.opts
-	parent := m.parentCtx
-	if parent == nil {
-		parent = context.Background()
-	}
 	m.retryTimer = time.AfterFunc(delay, func() {
-		m.mu.Lock()
-		if !m.autoRecoverable || m.status == "local" || m.cmd != nil || m.builtinSSH != nil {
-			m.mu.Unlock()
-			return
-		}
-		m.retryTimer = nil
-		m.mu.Unlock()
-		_, _ = m.Start(parent, opts)
+		m.fireScheduledRecovery(seq)
 	})
 }
 
-// TriggerRecoveryIfNeeded immediately wakes a recoverable error state (e.g. on
-// OS sleep/wake or screen unlock) without waiting for the 3-minute timer.
+// TriggerRecoveryIfNeeded immediately wakes a recoverable error/retry_wait state (e.g. on
+// OS sleep/wake or screen unlock) without waiting for the backoff timer.
 func (m *TunnelManager) TriggerRecoveryIfNeeded() bool {
 	m.mu.Lock()
-	if !m.autoRecoverable || m.status != "error" || m.cmd != nil || m.builtinSSH != nil || m.mode == "" || m.mode == "local" {
-		m.mu.Unlock()
+	canWake := m.desiredRunning &&
+		(m.autoRecoverable || m.phase == "retry_wait" || m.phase == "error") &&
+		m.status != "connected" &&
+		m.cmd == nil && m.builtinSSH == nil &&
+		m.mode != "" && m.mode != "local"
+	m.mu.Unlock()
+	if !canWake {
 		return false
 	}
-	if m.retryTimer != nil {
-		m.retryTimer.Stop()
-		m.retryTimer = nil
-	}
-	opts := m.opts
-	parent := m.parentCtx
-	if parent == nil {
-		parent = context.Background()
-	}
-	m.mu.Unlock()
-	go func() {
-		_, _ = m.Start(parent, opts)
-	}()
-	return true
+	return m.requestRecovery(0, "recovery_trigger", true, false)
 }
 
 func autoTunnelProviders(artifactDir string) []string {
@@ -921,20 +1012,42 @@ func (m *TunnelManager) Start(parent context.Context, req TunnelOptions) (Tunnel
 	if mode == "p2p" {
 		mode = "p2p_direct"
 	}
+	m.mu.Lock()
+	m.desiredRunning = true
+	m.retryAttempt = 0
+	m.recoveryInFlight = false
+	m.stopRetryTimerLocked()
+	m.mu.Unlock()
+	return m.startInternal(parent, req, false)
+}
+
+func (m *TunnelManager) startInternal(parent context.Context, req TunnelOptions, isRecovery bool) (TunnelSnapshot, error) {
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" || mode == "local" {
+		m.Stop()
+		return m.Snapshot(), nil
+	}
+	if mode == "p2p" {
+		mode = "p2p_direct"
+	}
 
 	if mode == "auto" {
 		candidates := autoTunnelProviders(m.config.State().ArtifactDir)
 		var lastSnap TunnelSnapshot
 		var lastErr error
+		allPermanent := true
 		for _, candidate := range candidates {
 			if parent.Err() != nil {
 				return m.Snapshot(), parent.Err()
 			}
-			snap, err, superseded := m.startProvider(parent, req, mode, candidate)
+			snap, err, superseded := m.startProvider(parent, req, mode, candidate, isRecovery)
 			if err == nil && snap.Status == "connected" {
 				return snap, nil
 			}
 			lastSnap, lastErr = snap, err
+			if err != nil && !isPermanentFailureReason(classifyTunnelError(err.Error())) {
+				allPermanent = false
+			}
 			if superseded || parent.Err() != nil {
 				return lastSnap, lastErr
 			}
@@ -942,14 +1055,17 @@ func (m *TunnelManager) Start(parent context.Context, req TunnelOptions) (Tunnel
 				return lastSnap, lastErr
 			}
 		}
-		return lastSnap, lastErr
+		if !isRecovery && !allPermanent && parent.Err() == nil {
+			m.requestRecovery(0, "all_providers_failed", false, false)
+		}
+		return m.Snapshot(), lastErr
 	}
 
-	snap, err, _ := m.startProvider(parent, req, mode, mode)
+	snap, err, _ := m.startProvider(parent, req, mode, mode, isRecovery)
 	return snap, err
 }
 
-func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions, mode string, resolved string) (TunnelSnapshot, error, bool) {
+func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions, mode string, resolved string, isRecovery bool) (TunnelSnapshot, error, bool) {
 	m.mu.Lock()
 	merged := m.opts
 	merged.Mode = mode
@@ -1001,19 +1117,30 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 	}
 	m.opts = merged
 	m.parentCtx = parent
+	m.desiredRunning = true
 	m.certReadyCh = make(chan struct{})
-	m.stopLocked()
+	cleanupPrev := m.detachProviderLocked()
 	myGen := m.gen
 	ctx, cancel := context.WithCancel(parent)
 	m.cancel = cancel
 	m.status = "connecting"
+	if isRecovery {
+		m.phase = "reconnecting"
+	} else {
+		m.phase = "starting"
+	}
 	m.mode = mode
 	m.resolvedProvider = resolved
 	m.lastError = ""
 	m.warning = ""
 	m.publicURL = ""
+	m.consecutiveProbeFailures = 0
 	m.download = nil
+	m.revision++
 	m.mu.Unlock()
+
+	cleanupPrev()
+	m.notifyStateChange()
 
 	isStale := func() bool {
 		m.mu.Lock()
@@ -1039,7 +1166,11 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		cancel()
 		stale := isStale()
 		if !stale {
-			m.setError(mode, resolved, err)
+			reason := classifyTunnelError(err.Error())
+			m.setErrorWithReason(mode, resolved, err, reason)
+			if mode != "auto" && !isRecovery && !isPermanentFailureReason(reason) {
+				m.requestRecovery(myGen, reason, false, false)
+			}
 		}
 		return m.Snapshot(), err, stale
 	}
@@ -1243,12 +1374,17 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		m.p2pHost = host
 		m.cancel = cancel
 		m.status = "connected"
+		m.phase = "connected"
 		m.mode = mode
 		m.resolvedProvider = resolved
 		m.publicURL = snap.ConnectURI
 		m.lastError = ""
+		m.failureReason = ""
 		m.autoRecoverable = false
-		m.retryAttempt = 0
+		m.recoveryInFlight = false
+		m.lastHealthyAt = time.Now().UTC()
+		m.revision++
+		m.armStabilityTimerLocked(myGen)
 		if m.startedAt.IsZero() {
 			m.startedAt = time.Now().UTC()
 		}
@@ -1260,6 +1396,7 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			cs.QuickTunnel = false
 			cs.PublicMcpURL = snap.ConnectURI
 		})
+		m.notifyStateChange()
 		return m.Snapshot(), nil, false
 
 	default:
@@ -1313,7 +1450,7 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 				case urlCh <- u:
 				default:
 				}
-				m.applyConnectedURL(mode, resolved, u)
+				m.applyConnectedURL(myGen, mode, resolved, u)
 			}
 			if cfTracker.IsRegistered() && m.cfStorm != nil && m.cfStorm.ObserveLine(line, time.Now()) {
 				LogWarn("tunnel", "detected cloudflared context-canceled storm (TUN/FakeIP half-open); rebuilding tunnel")
@@ -1330,35 +1467,71 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			case urlCh <- u:
 			default:
 			}
-			m.applyConnectedURL(mode, resolved, u)
+			m.applyConnectedURL(myGen, mode, resolved, u)
 		}
 	}
 
-	recordExitLocked := func(err error) {
-		if m.status == "local" {
+	// handleProviderExit updates state on unexpected process/SSH exit without holding m.mu
+	// during config updates, external callbacks, or recovery scheduling.
+	handleProviderExit := func(err error, wasActive bool, rel func()) {
+		if rel != nil {
+			rel()
+		}
+		if !wasActive {
 			return
 		}
-		m.status = "error"
 		detail := ""
 		outMu.Lock()
 		if len(outTail) > 0 {
 			detail = strings.Join(outTail, " | ")
 		}
 		outMu.Unlock()
+
+		var msg string
 		if err != nil {
-			m.lastError = i18n.T("tunnel.err.process_exited", err.Error())
+			msg = i18n.T("tunnel.err.process_exited", err.Error())
 		} else {
-			m.lastError = i18n.T("tunnel.err.process_exited_unexpected")
+			msg = i18n.T("tunnel.err.process_exited_unexpected")
 		}
 		if detail != "" {
-			m.lastError += "（" + detail + "）"
+			msg += "（" + detail + "）"
 		}
-		LogError("tunnel", "provider=%s exited: %s", resolved, m.lastError)
+		reason := classifyTunnelError(detail + " " + msg)
+		if reason == "tunnel_error" {
+			reason = "process_exited"
+		}
+
+		m.mu.Lock()
+		if m.gen != myGen || m.status == "local" || !m.desiredRunning {
+			m.mu.Unlock()
+			return
+		}
+		watchdogCancel := m.watchdogCancel
+		m.watchdogCancel = nil
+		if m.stableTimer != nil {
+			m.stableTimer.Stop()
+			m.stableTimer = nil
+		}
+		m.status = "error"
+		m.phase = "error"
+		m.lastError = msg
+		m.failureReason = reason
 		m.publicURL = ""
+		m.consecutiveProbeFailures = 0
+		m.revision++
+		m.mu.Unlock()
+
+		if watchdogCancel != nil {
+			watchdogCancel()
+		}
+		LogError("tunnel", "provider=%s exited: %s", resolved, msg)
 		m.config.UpdateState(func(cs *ConfigState) {
 			cs.PublicMcpURL = ""
 		})
-		m.scheduleRecoveryLocked()
+		m.notifyStateChange()
+		if mode != "auto" {
+			m.requestRecovery(myGen, reason, false, false)
+		}
 	}
 
 	if isStale() || ctx.Err() != nil {
@@ -1386,12 +1559,13 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		go func() {
 			err := <-tun.done
 			m.mu.Lock()
-			if m.builtinSSH == tun {
+			wasActive := m.builtinSSH == tun
+			if wasActive {
 				m.builtinSSH = nil
 				m.cancel = nil
-				recordExitLocked(err)
 			}
 			m.mu.Unlock()
+			handleProviderExit(err, wasActive, nil)
 			close(exitCh)
 		}()
 	} else {
@@ -1440,23 +1614,21 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 			err := cmd.Wait()
 			var release func()
 			m.mu.Lock()
-			if m.cmd == cmd {
+			wasActive := m.cmd == cmd
+			if wasActive {
 				m.cmd = nil
 				m.cancel = nil
 				release = m.releaseChild
 				m.releaseChild = nil
-				recordExitLocked(err)
 			}
 			m.mu.Unlock()
-			if release != nil {
-				release()
-			}
+			handleProviderExit(err, wasActive, release)
 			close(exitCh)
 		}()
 	}
 
 	if fixedURL != "" {
-		m.applyConnectedURL(mode, resolved, strings.TrimRight(fixedURL, "/"))
+		m.applyConnectedURL(myGen, mode, resolved, strings.TrimRight(fixedURL, "/"))
 		return m.Snapshot(), nil, false
 	}
 
@@ -1467,7 +1639,7 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 
 	select {
 	case u := <-urlCh:
-		m.applyConnectedURL(mode, resolved, u)
+		m.applyConnectedURL(myGen, mode, resolved, u)
 		if resolved == "cloudflare_auth" {
 			go m.probeCloudflareAuthHealth(ctx, myGen, u, st.Port)
 		}
@@ -1480,7 +1652,10 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 		return snap, fmt.Errorf("%s", i18n.T("tunnel.err.process_exited_unexpected")), isStale()
 	case <-time.After(waitTimeout):
 		var timeoutErr error
+		var cleanup func()
 		stale := false
+		shouldNotify := false
+		shouldRecover := false
 		m.mu.Lock()
 		stale = m.gen != myGen
 		if !stale && m.publicURL == "" {
@@ -1498,22 +1673,28 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 				} else {
 					m.lastError = i18n.T("tunnel.err.timeout")
 				}
-				m.stopLocked()
-				m.status = "error"
-				if mode != "auto" {
-					m.scheduleRecoveryLocked()
-				}
-				timeoutErr = fmt.Errorf("%s", m.lastError)
 			} else {
 				m.lastError = i18n.T("tunnel.err.timeout")
-				if mode == "auto" {
-					m.stopLocked()
-					m.status = "error"
-					timeoutErr = fmt.Errorf("%s", m.lastError)
-				}
 			}
+			cleanup = m.detachProviderLocked()
+			m.status = "error"
+			m.phase = "error"
+			m.failureReason = "startup_timeout"
+			m.revision++
+			timeoutErr = fmt.Errorf("%s", m.lastError)
+			shouldNotify = true
+			shouldRecover = mode != "auto" && !isRecovery
 		}
 		m.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
+		if shouldNotify {
+			m.notifyStateChange()
+		}
+		if shouldRecover {
+			m.requestRecovery(0, "startup_timeout", false, false)
+		}
 		return m.Snapshot(), timeoutErr, stale
 	case <-parent.Done():
 		m.Stop()
@@ -1521,23 +1702,36 @@ func (m *TunnelManager) startProvider(parent context.Context, req TunnelOptions,
 	}
 }
 
-func (m *TunnelManager) applyConnectedURL(mode, resolved, baseURL string) {
+func (m *TunnelManager) applyConnectedURL(expectedGen uint64, mode, resolved, baseURL string) {
+	nowUTC := time.Now().UTC()
+	localPort := m.config.State().Port
 	m.mu.Lock()
-	alreadySame := m.status == "connected" && m.resolvedProvider == resolved && m.publicURL == baseURL
+	if expectedGen != 0 && m.gen != expectedGen {
+		m.mu.Unlock()
+		return
+	}
+	alreadySame := m.status == "connected" && m.phase == "connected" && m.resolvedProvider == resolved && m.publicURL == baseURL
 	m.status = "connected"
+	m.phase = "connected"
 	m.mode = mode
 	m.resolvedProvider = resolved
 	m.publicURL = baseURL
 	m.lastError = ""
+	m.failureReason = ""
 	m.warning = ""
+	m.consecutiveProbeFailures = 0
+	m.lastHealthyAt = nowUTC
 	m.autoRecoverable = false
-	m.retryAttempt = 0
-	if m.retryTimer != nil {
-		m.retryTimer.Stop()
-		m.retryTimer = nil
-	}
+	m.recoveryInFlight = false
+	m.stopRetryTimerLocked()
 	if m.startedAt.IsZero() {
-		m.startedAt = time.Now().UTC()
+		m.startedAt = nowUTC
+	}
+	curGen := m.gen
+	if !alreadySame {
+		m.revision++
+		m.armStabilityTimerLocked(curGen)
+		m.startWatchdogLocked(curGen, baseURL, localPort)
 	}
 	m.mu.Unlock()
 
@@ -1564,17 +1758,24 @@ func (m *TunnelManager) applyConnectedURL(mode, resolved, baseURL string) {
 }
 
 func (m *TunnelManager) setError(mode, resolved string, err error) {
+	m.setErrorWithReason(mode, resolved, err, classifyTunnelError(err.Error()))
+}
+
+func (m *TunnelManager) setErrorWithReason(mode, resolved string, err error, reason string) {
 	redacted := RedactProxyURL(err.Error())
 	m.mu.Lock()
 	m.status = "error"
+	m.phase = "error"
 	m.mode = mode
 	m.resolvedProvider = resolved
 	m.publicURL = ""
 	m.download = nil
 	m.warning = ""
 	m.lastError = redacted
+	m.failureReason = reason
+	m.revision++
 	m.mu.Unlock()
-	LogError("tunnel", "mode=%s provider=%s failed: %s", mode, resolved, redacted)
+	LogError("tunnel", "mode=%s provider=%s failed (%s): %s", mode, resolved, reason, redacted)
 	m.notifyStateChange()
 }
 
@@ -1732,18 +1933,7 @@ func (s *cfCancelStormTracker) ResetStorm() {
 }
 
 func (m *TunnelManager) triggerCancelStormRebuild(expectedGen uint64) {
-	m.mu.Lock()
-	if m.gen != expectedGen || m.status == "local" {
-		m.mu.Unlock()
-		return
-	}
-	parentCtx := m.parentCtx
-	opts := m.opts
-	m.mu.Unlock()
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	_, _ = m.Start(parentCtx, opts)
+	m.requestRecovery(expectedGen, "cancel_storm", true, true)
 }
 
 func cloudflareTunnelProtocol() string {

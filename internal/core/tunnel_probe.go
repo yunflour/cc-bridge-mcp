@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -216,10 +217,17 @@ func ProbePublicHealth(ctx context.Context, publicURL string) (*HealthProbeResul
 		}
 	}
 
+	clientTimeout := 8 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < clientTimeout {
+			clientTimeout = rem
+		}
+	}
+
 	var resp *http.Response
 	if hasFakeIP {
 		if ips, dohErr := ResolvePublicIPv4ViaDoH(ctx, host); dohErr == nil && len(ips) > 0 {
-			dialer := &net.Dialer{Timeout: 6 * time.Second}
+			dialer := &net.Dialer{Timeout: clientTimeout}
 			tr := &http.Transport{
 				DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
 					return dialer.DialContext(dctx, network, net.JoinHostPort(ips[0], port))
@@ -232,7 +240,7 @@ func ProbePublicHealth(ctx context.Context, publicURL string) (*HealthProbeResul
 				return nil, reqErr
 			}
 			req.Host = host
-			resp, err = (&http.Client{Timeout: 8 * time.Second, Transport: tr}).Do(req)
+			resp, err = (&http.Client{Timeout: clientTimeout, Transport: tr}).Do(req)
 		}
 	}
 	if resp == nil && err == nil {
@@ -240,7 +248,7 @@ func ProbePublicHealth(ctx context.Context, publicURL string) (*HealthProbeResul
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		resp, err = tunnelHTTPClient(8 * time.Second).Do(req)
+		resp, err = tunnelHTTPClient(clientTimeout).Do(req)
 	}
 	if err != nil {
 		return nil, err
@@ -277,3 +285,132 @@ func isTsfunnelCertReadyEvent(line string) bool {
 	}
 	return ev.Event == "cert_ready"
 }
+
+// ProbeLocalHealth verifies that the local LocalMCP HTTP server on 127.0.0.1:<port>/health
+// is responsive and returns HTTP 200 with {"ok": true}. It bypasses system proxies.
+func ProbeLocalHealth(ctx context.Context, port int) (*HealthProbeResult, error) {
+	if port <= 0 {
+		return nil, fmt.Errorf("invalid local port: %d", port)
+	}
+	timeout := 3 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < timeout {
+			timeout = rem
+		}
+	}
+	tr := &http.Transport{
+		Proxy:       nil,
+		DialContext: (&net.Dialer{Timeout: timeout}).DialContext,
+	}
+	defer tr.CloseIdleConnections()
+
+	probeURL := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := (&http.Client{Timeout: timeout, Transport: tr}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	res := &HealthProbeResult{StatusCode: resp.StatusCode}
+	if resp.StatusCode != http.StatusOK {
+		return res, nil
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+	if readErr != nil {
+		return res, readErr
+	}
+	var payload struct {
+		OK bool `json:"ok"`
+	}
+	if json.Unmarshal(body, &payload) == nil && payload.OK {
+		res.Healthy = true
+	}
+	return res, nil
+}
+
+// ProbeNetworkReachability performs a fast parallel TCP reachability probe to
+// public DNS endpoints (1.1.1.1:443 and 223.5.5.5:443) to distinguish full
+// local network outage from a tunnel-specific failure.
+func ProbeNetworkReachability(ctx context.Context) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+
+	targets := []string{"1.1.1.1:443", "223.5.5.5:443"}
+	resCh := make(chan bool, len(targets))
+	for _, target := range targets {
+		go func(addr string) {
+			d := &net.Dialer{Timeout: 2500 * time.Millisecond}
+			conn, err := d.DialContext(probeCtx, "tcp", addr)
+			if err == nil {
+				_ = conn.Close()
+				resCh <- true
+				return
+			}
+			resCh <- false
+		}(target)
+	}
+	for i := 0; i < len(targets); i++ {
+		select {
+		case ok := <-resCh:
+			if ok {
+				cancel()
+				return true
+			}
+		case <-probeCtx.Done():
+			return false
+		}
+	}
+	return false
+}
+
+// ClassifyProbeFailure maps a public health probe outcome into a machine-readable failureReason.
+func ClassifyProbeFailure(res *HealthProbeResult, err error) string {
+	if res != nil {
+		switch {
+		case res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden:
+			return "public_auth_rejected"
+		case res.StatusCode == http.StatusNotFound:
+			return "public_route_not_found"
+		case res.StatusCode >= 500:
+			return "public_health_http_5xx"
+		case !res.Healthy:
+			return "public_health_unhealthy"
+		}
+	}
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "public_health_timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "public_health_timeout"
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "public_dns_error"
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "network is unreachable"),
+		strings.Contains(low, "no route to host"),
+		strings.Contains(low, "network is down"),
+		strings.Contains(low, "host is unreachable"),
+		strings.Contains(low, "socket operation was attempted to an unreachable network"):
+		return "network_unavailable"
+	case strings.Contains(low, "no such host"),
+		strings.Contains(low, "lookup "):
+		return "public_dns_error"
+	case strings.Contains(low, "timeout"),
+		strings.Contains(low, "deadline exceeded"):
+		return "public_health_timeout"
+	default:
+		return "public_health_error"
+	}
+}
+

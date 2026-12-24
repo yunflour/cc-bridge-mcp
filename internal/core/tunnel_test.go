@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -156,6 +158,7 @@ func TestTsfunnelCertReadyAndRetryDelay(t *testing.T) {
 	tm.mu.Lock()
 	tm.mode = "cloudflare_quick"
 	tm.status = "error"
+	tm.desiredRunning = true
 	tm.scheduleRecoveryLocked()
 	if !tm.autoRecoverable || tm.retryTimer == nil {
 		tm.mu.Unlock()
@@ -471,5 +474,469 @@ func TestExtractTunnelPublicURLStripsANSIAndRejectsDashboardLinks(t *testing.T) 
 				t.Fatalf("ExtractTunnelPublicURL(%q, %q) = %q, want %q", tc.line, tc.provider, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTunnelWatchdogDegradedAndImmediateRecovery(t *testing.T) {
+	cfg := NewRuntimeConfig(t.TempDir())
+	tm := NewTunnelManager(cfg)
+	defer tm.Stop()
+
+	sub, unsub := tm.Subscribe()
+	defer unsub()
+
+	var probeCalls atomic.Int32
+	var recoveryCalls atomic.Int32
+	recoveryDone := make(chan struct{}, 1)
+
+	tm.mu.Lock()
+	tm.mode = "cloudflare_quick"
+	tm.resolvedProvider = "cloudflare_quick"
+	tm.desiredRunning = true
+	tm.status = "connected"
+	tm.phase = "connected"
+	tm.publicURL = "https://demo-watchdog.trycloudflare.com"
+	tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+	tm.gen = 1
+	tm.watchdogInterval = 20 * time.Millisecond
+	tm.watchdogRetryInterval = 15 * time.Millisecond
+	tm.watchdogProbeTimeout = 200 * time.Millisecond
+	tm.watchdogFailThreshold = 3
+	tm.probePublicFn = func(ctx context.Context, publicURL string) (*HealthProbeResult, error) {
+		probeCalls.Add(1)
+		return &HealthProbeResult{StatusCode: http.StatusBadGateway, Healthy: false}, nil
+	}
+	tm.probeLocalFn = func(ctx context.Context, port int) (*HealthProbeResult, error) {
+		return &HealthProbeResult{StatusCode: http.StatusOK, Healthy: true}, nil
+	}
+	tm.probeNetworkFn = func(ctx context.Context) bool {
+		return true
+	}
+	tm.startRecoveryFn = func(ctx context.Context, opts TunnelOptions) (TunnelSnapshot, error) {
+		recoveryCalls.Add(1)
+		select {
+		case recoveryDone <- struct{}{}:
+		default:
+		}
+		return TunnelSnapshot{Status: "connected", Phase: "connected"}, nil
+	}
+	tm.startWatchdogLocked(1, tm.publicURL, 8787)
+	tm.mu.Unlock()
+
+	sawDegraded := false
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case snap := <-sub:
+			if snap.Phase == "degraded" && snap.ConsecutiveProbeFailures >= 1 {
+				sawDegraded = true
+			}
+		case <-recoveryDone:
+			if !sawDegraded {
+				t.Fatalf("expected at least one degraded notification before recovery")
+			}
+			if got := probeCalls.Load(); got < 3 {
+				t.Fatalf("expected >= 3 public probe attempts before recovery, got %d", got)
+			}
+			if got := recoveryCalls.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 immediate recovery call, got %d", got)
+			}
+			return
+		case <-deadline:
+			t.Fatalf("timed out waiting for watchdog recovery (probes=%d, degraded=%v, recoveries=%d)", probeCalls.Load(), sawDegraded, recoveryCalls.Load())
+		}
+	}
+}
+
+func TestTunnelLayeredDiagnosisSkipsRestartForLocalNetworkAndPermanent(t *testing.T) {
+	t.Run("local_service_unhealthy", func(t *testing.T) {
+		cfg := NewRuntimeConfig(t.TempDir())
+		tm := NewTunnelManager(cfg)
+		defer tm.Stop()
+
+		var probeCalls atomic.Int32
+		var recoveryCalls atomic.Int32
+		diagnosed := make(chan TunnelSnapshot, 4)
+		sub, unsub := tm.Subscribe()
+		defer unsub()
+
+		tm.mu.Lock()
+		tm.mode = "cloudflare_quick"
+		tm.desiredRunning = true
+		tm.status = "connected"
+		tm.phase = "connected"
+		tm.publicURL = "https://local-down.trycloudflare.com"
+		tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+		tm.gen = 1
+		tm.watchdogInterval = 15 * time.Millisecond
+		tm.watchdogRetryInterval = 15 * time.Millisecond
+		tm.watchdogProbeTimeout = 100 * time.Millisecond
+		tm.watchdogFailThreshold = 3
+		tm.probePublicFn = func(ctx context.Context, publicURL string) (*HealthProbeResult, error) {
+			probeCalls.Add(1)
+			return &HealthProbeResult{StatusCode: http.StatusBadGateway, Healthy: false}, nil
+		}
+		tm.probeLocalFn = func(ctx context.Context, port int) (*HealthProbeResult, error) {
+			return &HealthProbeResult{StatusCode: http.StatusServiceUnavailable, Healthy: false}, nil
+		}
+		tm.probeNetworkFn = func(ctx context.Context) bool { return true }
+		tm.startRecoveryFn = func(ctx context.Context, opts TunnelOptions) (TunnelSnapshot, error) {
+			recoveryCalls.Add(1)
+			return TunnelSnapshot{Status: "connected"}, nil
+		}
+		tm.startWatchdogLocked(1, tm.publicURL, 8787)
+		tm.mu.Unlock()
+
+		go func() {
+			for snap := range sub {
+				if snap.FailureReason == "local_service_unhealthy" {
+					select {
+					case diagnosed <- snap:
+					default:
+					}
+				}
+			}
+		}()
+
+		select {
+		case snap := <-diagnosed:
+			if snap.Phase != "degraded" {
+				t.Fatalf("phase = %q, want degraded", snap.Phase)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for local_service_unhealthy diagnosis (probes=%d)", probeCalls.Load())
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := recoveryCalls.Load(); got != 0 {
+			t.Fatalf("local service failure must not restart tunnel, got %d recovery calls", got)
+		}
+	})
+
+	t.Run("network_unavailable", func(t *testing.T) {
+		cfg := NewRuntimeConfig(t.TempDir())
+		tm := NewTunnelManager(cfg)
+		defer tm.Stop()
+
+		var recoveryCalls atomic.Int32
+		diagnosed := make(chan TunnelSnapshot, 4)
+		sub, unsub := tm.Subscribe()
+		defer unsub()
+
+		tm.mu.Lock()
+		tm.mode = "cloudflare_quick"
+		tm.desiredRunning = true
+		tm.status = "connected"
+		tm.phase = "connected"
+		tm.publicURL = "https://net-down.trycloudflare.com"
+		tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+		tm.gen = 1
+		tm.watchdogInterval = 15 * time.Millisecond
+		tm.watchdogRetryInterval = 15 * time.Millisecond
+		tm.watchdogProbeTimeout = 100 * time.Millisecond
+		tm.watchdogFailThreshold = 3
+		tm.probePublicFn = func(ctx context.Context, publicURL string) (*HealthProbeResult, error) {
+			return nil, context.DeadlineExceeded
+		}
+		tm.probeLocalFn = func(ctx context.Context, port int) (*HealthProbeResult, error) {
+			return &HealthProbeResult{StatusCode: http.StatusOK, Healthy: true}, nil
+		}
+		tm.probeNetworkFn = func(ctx context.Context) bool { return false }
+		tm.startRecoveryFn = func(ctx context.Context, opts TunnelOptions) (TunnelSnapshot, error) {
+			recoveryCalls.Add(1)
+			return TunnelSnapshot{Status: "connected"}, nil
+		}
+		tm.startWatchdogLocked(1, tm.publicURL, 8787)
+		tm.mu.Unlock()
+
+		go func() {
+			for snap := range sub {
+				if snap.FailureReason == "network_unavailable" {
+					select {
+					case diagnosed <- snap:
+					default:
+					}
+				}
+			}
+		}()
+
+		select {
+		case snap := <-diagnosed:
+			if snap.Phase != "degraded" {
+				t.Fatalf("phase = %q, want degraded", snap.Phase)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for network_unavailable diagnosis")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := recoveryCalls.Load(); got != 0 {
+			t.Fatalf("network unavailable must not blindly restart tunnel, got %d recovery calls", got)
+		}
+	})
+
+	t.Run("permanent_config_error_stops_retry", func(t *testing.T) {
+		cfg := NewRuntimeConfig(t.TempDir())
+		tm := NewTunnelManager(cfg)
+		defer tm.Stop()
+
+		tm.mu.Lock()
+		tm.mode = "cloudflare_named"
+		tm.desiredRunning = true
+		tm.gen = 2
+		tm.mu.Unlock()
+
+		scheduled := tm.requestRecovery(2, "auth_invalid", true, false)
+		if scheduled {
+			t.Fatalf("permanent auth_invalid error must not schedule recovery")
+		}
+		snap := tm.Snapshot()
+		if snap.Phase != "error" || snap.FailureReason != "auth_invalid" || snap.NextRetryAt != "" {
+			t.Fatalf("unexpected snapshot after permanent error: %+v", snap)
+		}
+		tm.mu.Lock()
+		hasTimer := tm.retryTimer != nil
+		autoRec := tm.autoRecoverable
+		tm.mu.Unlock()
+		if hasTimer || autoRec {
+			t.Fatalf("permanent error must leave retryTimer=nil and autoRecoverable=false")
+		}
+	})
+}
+
+func TestTunnelConcurrentRecoveryDeduplication(t *testing.T) {
+	cfg := NewRuntimeConfig(t.TempDir())
+	tm := NewTunnelManager(cfg)
+	defer tm.Stop()
+
+	gate := make(chan struct{})
+	started := make(chan struct{}, 4)
+	var active atomic.Int32
+	var maxConcurrent atomic.Int32
+	var total atomic.Int32
+
+	tm.mu.Lock()
+	tm.mode = "cloudflare_quick"
+	tm.desiredRunning = true
+	tm.status = "error"
+	tm.opts = TunnelOptions{Mode: "cloudflare_quick", Port: 8787}
+	tm.gen = 1
+	tm.startRecoveryFn = func(ctx context.Context, opts TunnelOptions) (TunnelSnapshot, error) {
+		cur := active.Add(1)
+		total.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-gate
+		active.Add(-1)
+		return TunnelSnapshot{Status: "connected", Phase: "connected"}, nil
+	}
+	tm.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				tm.requestRecovery(0, "public_probe_failed", true, false)
+			} else {
+				tm.RetryNow()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for recovery goroutine to start")
+	}
+	close(gate)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		tm.mu.Lock()
+		inFlight := tm.recoveryInFlight
+		tm.mu.Unlock()
+		if !inFlight {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("max concurrent recoveries = %d, want 1", got)
+	}
+	if got := total.Load(); got != 1 {
+		t.Fatalf("total recoveries = %d, want 1", got)
+	}
+}
+
+func TestTunnelUserStopCancelsRecoveryAndWatchdog(t *testing.T) {
+	cfg := NewRuntimeConfig(t.TempDir())
+	tm := NewTunnelManager(cfg)
+
+	var recoveryCalls atomic.Int32
+	tm.mu.Lock()
+	tm.mode = "cloudflare_quick"
+	tm.desiredRunning = true
+	tm.status = "connected"
+	tm.phase = "connected"
+	tm.publicURL = "https://stop-test.trycloudflare.com"
+	tm.gen = 1
+	tm.retryAttempt = 1
+	tm.watchdogInterval = 20 * time.Millisecond
+	tm.probePublicFn = func(ctx context.Context, publicURL string) (*HealthProbeResult, error) {
+		return &HealthProbeResult{StatusCode: http.StatusOK, Healthy: true}, nil
+	}
+	tm.startRecoveryFn = func(ctx context.Context, opts TunnelOptions) (TunnelSnapshot, error) {
+		recoveryCalls.Add(1)
+		return TunnelSnapshot{Status: "connected"}, nil
+	}
+	tm.startWatchdogLocked(1, tm.publicURL, 8787)
+	tm.armStabilityTimerLocked(1)
+	tm.mu.Unlock()
+
+	// Schedule a delayed recovery before Stop()
+	tm.requestRecovery(1, "public_probe_failed", false, false)
+
+	// User explicitly stops tunnel
+	tm.Stop()
+
+	snap := tm.Snapshot()
+	if snap.DesiredRunning || snap.Status != "local" || snap.Phase != "stopped" {
+		t.Fatalf("unexpected snapshot after Stop(): %+v", snap)
+	}
+	tm.mu.Lock()
+	hasRetry := tm.retryTimer != nil
+	hasWatchdog := tm.watchdogCancel != nil
+	hasStable := tm.stableTimer != nil
+	tm.mu.Unlock()
+	if hasRetry || hasWatchdog || hasStable {
+		t.Fatalf("Stop() leaked resources: retry=%v watchdog=%v stable=%v", hasRetry, hasWatchdog, hasStable)
+	}
+
+	// Post-stop recovery triggers must be ignored
+	if tm.requestRecovery(0, "public_probe_failed", true, false) {
+		t.Fatalf("requestRecovery after user Stop() must return false")
+	}
+	if tm.TriggerRecoveryIfNeeded() {
+		t.Fatalf("TriggerRecoveryIfNeeded after user Stop() must return false")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := recoveryCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 recovery calls after Stop(), got %d", got)
+	}
+}
+
+func TestTunnelStaleGenAndStabilityWindowReset(t *testing.T) {
+	cfg := NewRuntimeConfig(t.TempDir())
+	tm := NewTunnelManager(cfg)
+	defer tm.Stop()
+
+	tm.mu.Lock()
+	tm.mode = "cloudflare_quick"
+	tm.desiredRunning = true
+	tm.gen = 5
+	tm.retryAttempt = 4
+	tm.stableWindow = 40 * time.Millisecond
+	tm.watchdogInterval = 5 * time.Second
+	tm.probePublicFn = func(ctx context.Context, publicURL string) (*HealthProbeResult, error) {
+		return &HealthProbeResult{StatusCode: http.StatusOK, Healthy: true}, nil
+	}
+	tm.mu.Unlock()
+
+	// Stale generation callbacks must be ignored
+	tm.applyConnectedURL(4, "cloudflare_quick", "cloudflare_quick", "https://stale.trycloudflare.com")
+	if got := tm.Snapshot().PublicURL; got != "" {
+		t.Fatalf("stale applyConnectedURL should be ignored, got %q", got)
+	}
+	if tm.requestRecovery(4, "public_probe_failed", true, false) {
+		t.Fatalf("stale requestRecovery should be rejected")
+	}
+
+	// Current generation succeeds and arms stability timer
+	tm.applyConnectedURL(5, "cloudflare_quick", "cloudflare_quick", "https://fresh.trycloudflare.com")
+	snap := tm.Snapshot()
+	if snap.PublicURL != "https://fresh.trycloudflare.com" || snap.Phase != "connected" || snap.LastHealthyAt == "" {
+		t.Fatalf("unexpected snapshot after valid applyConnectedURL: %+v", snap)
+	}
+	if snap.RetryAttempt != 4 {
+		t.Fatalf("retryAttempt should remain 4 until stability window elapses, got %d", snap.RetryAttempt)
+	}
+
+	time.Sleep(80 * time.Millisecond)
+	if got := tm.Snapshot().RetryAttempt; got != 0 {
+		t.Fatalf("retryAttempt should reset to 0 after stability window, got %d", got)
+	}
+
+	// Verify jittered backoff table stays within ±20% bounds
+	expectedBase := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		60 * time.Second,
+		180 * time.Second,
+	}
+	for i, base := range expectedBase {
+		d := tunnelRetryDelayWithJitter(i + 1)
+		minD := time.Duration(float64(base) * 0.79)
+		maxD := time.Duration(float64(base) * 1.21)
+		if d < minD || d > maxD {
+			t.Fatalf("attempt %d jittered delay = %v, want within [%v, %v]", i+1, d, minD, maxD)
+		}
+	}
+}
+
+func TestTunnelMultiSubscriberNonBlockingAndCoalescing(t *testing.T) {
+	cfg := NewRuntimeConfig(t.TempDir())
+	tm := NewTunnelManager(cfg)
+	defer tm.Stop()
+
+	slowCh, unsubSlow := tm.Subscribe()
+	defer unsubSlow()
+	fastCh, unsubFast := tm.Subscribe()
+	defer unsubFast()
+
+	start := time.Now()
+	for i := 1; i <= 50; i++ {
+		tm.mu.Lock()
+		tm.revision = uint64(i)
+		tm.mu.Unlock()
+		tm.notifyStateChange()
+		// Fast consumer drains promptly
+		select {
+		case <-fastCh:
+		default:
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("broadcast blocked on slow subscriber: took %v", elapsed)
+	}
+
+	// Slow subscriber should receive the latest coalesced snapshot (revision 50)
+	select {
+	case snap := <-slowCh:
+		if snap.Revision != 50 {
+			t.Fatalf("slow subscriber got stale revision %d, want 50", snap.Revision)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("slow subscriber did not receive coalesced snapshot")
+	}
+
+	unsubSlow()
+	unsubFast()
+	tm.subMu.Lock()
+	remaining := len(tm.subscribers)
+	tm.subMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 subscribers after unsubscribe, got %d", remaining)
 	}
 }
