@@ -674,7 +674,8 @@ func TestTunnelLayeredDiagnosisSkipsRestartForLocalNetworkAndPermanent(t *testin
 		defer tm.Stop()
 
 		tm.mu.Lock()
-		tm.mode = "cloudflare_named"
+		tm.mode = "cloudflare_auth"
+		tm.status = "connecting"
 		tm.desiredRunning = true
 		tm.gen = 2
 		tm.mu.Unlock()
@@ -902,10 +903,11 @@ func TestTunnelMultiSubscriberNonBlockingAndCoalescing(t *testing.T) {
 
 	start := time.Now()
 	for i := 1; i <= 50; i++ {
-		tm.mu.Lock()
-		tm.revision = uint64(i)
-		tm.mu.Unlock()
-		tm.notifyStateChange()
+		tm.broadcastSnapshot(TunnelSnapshot{
+			Status:   "connected",
+			Phase:    "connected",
+			Revision: uint64(i),
+		})
 		// Fast consumer drains promptly
 		select {
 		case <-fastCh:
