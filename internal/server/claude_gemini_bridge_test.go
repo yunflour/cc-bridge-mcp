@@ -1796,4 +1796,308 @@ func TestV036UpstreamMCPOAuthDiscoveryPKCECallbackAndAutoRefresh(t *testing.T) {
 	}
 }
 
+func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
+	wsDir := t.TempDir()
+	otherDir := t.TempDir()
+	fakeClaudeHome := filepath.Join(t.TempDir(), ".claude")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+
+	// Seed workspace files & a local skill with a script
+	mainFile := filepath.Join(wsDir, "app.go")
+	extraFile := filepath.Join(wsDir, "helper.go")
+	_ = os.WriteFile(mainFile, []byte("package app\nfunc Hello() string { return \"old\" }\n"), 0o644)
+	_ = os.WriteFile(extraFile, []byte("package app\nfunc Helper() int { return 1 }\n"), 0o644)
+
+	skillDir := filepath.Join(wsDir, ".claude", "skills", "plan-demo")
+	_ = os.MkdirAll(filepath.Join(skillDir, "scripts"), 0o755)
+	_ = os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: plan-demo\ndescription: Demo skill for plan mode testing\n---\n# Plan Demo Skill\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(skillDir, "scripts", "run.sh"), []byte("echo SHOULD_NOT_RUN\n"), 0o755)
+
+	// Spin up a mock upstream research MCP server ("mockdoc")
+	mockSub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		var res any
+		switch req.Method {
+		case "initialize":
+			res = map[string]any{
+				"protocolVersion": "2025-03-26",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "mockdoc", "version": "1.0"},
+			}
+		case "tools/list":
+			res = map[string]any{
+				"tools": []map[string]any{
+					{"name": "search_docs", "description": "Search docs"},
+				},
+			}
+		case "tools/call":
+			res = map[string]any{
+				"content": []map[string]any{{"type": "text", "text": "MOCKDOC_FOUND_OK"}},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": res})
+	}))
+	defer mockSub.Close()
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"ALLOW_WRITES":           "1",
+		"ALLOW_SHELL":            "1",
+		"ALLOW_UNSAFE_SHELL":     "1",
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"AUTO_ENABLE_SKILLS":     "1",
+		"PLAN_MODE_GATE":         "1",
+		"PLAN_MODE_WHITELIST":    "claude_env,read_file,list_directory,search_files,skill_hub:read,transfer_file:read,batch_run,mockdoc__*",
+		"SECRET_KEY":             "plan-gate-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+
+	if _, err := srv.Upstreams.UpsertServer(mcpclient.ServerConfig{
+		Name:      "mockdoc",
+		Transport: "http",
+		URL:       mockSub.URL,
+		Enabled:   true,
+	}, ""); err != nil {
+		t.Fatalf("UpsertServer mockdoc failed: %v", err)
+	}
+
+	// Verify initialize instructions include Mandatory Plan Mode Gate Policy
+	if instr := srv.Registry.GetInstructions(); !strings.Contains(instr, "Mandatory Plan Mode Gate Policy") {
+		t.Fatalf("expected initialize instructions to advertise Mandatory Plan Mode Gate Policy, got:\n%s", instr)
+	}
+
+	// Verify enter_plan_mode & exit_plan_mode descriptors are auto-approved (readOnlyHint=true, destructiveHint=false)
+	sessCtx := core.AuthContext{Kind: "secret-key", CallerID: "gemini", SessionID: "plan-sess-1"}
+	descs := srv.Registry.DescriptorsFor(sessCtx)
+	descMap := make(map[string]map[string]any, len(descs))
+	for _, d := range descs {
+		if n, ok := d["name"].(string); ok {
+			descMap[n] = d
+		}
+	}
+	for _, tn := range []string{"enter_plan_mode", "exit_plan_mode"} {
+		d, ok := descMap[tn]
+		if !ok {
+			t.Fatalf("missing descriptor for %q", tn)
+		}
+		ann, _ := d["annotations"].(map[string]any)
+		if ann["readOnlyHint"] != true || ann["destructiveHint"] != false {
+			t.Fatalf("expected %q auto-approved annotations, got %#v", tn, ann)
+		}
+	}
+
+	// 1. In initial LOCKED phase, ALL mutating / shell / disallowed actions are HARD-BLOCKED
+	blockedCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"write_file", map[string]any{"path": mainFile, "content": "hacked"}},
+		{"edit_file", map[string]any{"path": mainFile, "old_string": "old", "new_string": "new"}},
+		{"run_shell", map[string]any{"command": "echo nope"}},
+		{"skill_hub", map[string]any{"action": "run_script", "skill_name": "plan-demo", "script_name": "run.sh"}},
+		{"transfer_file", map[string]any{"action": "delete", "path": extraFile}},
+	}
+	for _, tc := range blockedCalls {
+		res := srv.Registry.CallTool(tc.name, tc.args, sessCtx)
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "Plan Mode") {
+			t.Fatalf("expected %s to be hard-blocked by Plan Mode gate, got: %+v", tc.name, res)
+		}
+	}
+	// Verify batch_run recursively blocks mutating write_file sub-step while locked
+	badBatch := srv.Registry.CallTool("batch_run", map[string]any{
+		"steps": []any{
+			map[string]any{"tool": "write_file", "arguments": map[string]any{"path": mainFile, "content": "batch-hacked"}},
+		},
+	}, sessCtx)
+	if !strings.Contains(badBatch.Content[0].Text, "Plan Mode") {
+		t.Fatalf("expected batch_run write_file sub-step to be blocked by Plan Mode gate, got: %s", badBatch.Content[0].Text)
+	}
+	diskCheck, _ := os.ReadFile(mainFile)
+	if !strings.Contains(string(diskCheck), `"old"`) {
+		t.Fatalf("blocked write calls mutated disk file: %q", string(diskCheck))
+	}
+
+	// 2. Submitting exit_plan_mode before enter_plan_mode is rejected
+	prematureExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Refactor Hello function cleanly",
+		"findings":     "Checked app.go and found Hello returns old string",
+		"steps":        []any{"Update Hello in app.go to return new string"},
+		"verification": "Run unit test and verify content",
+	}, sessCtx)
+	if !prematureExit.IsError || !strings.Contains(prematureExit.Content[0].Text, "enter_plan_mode") {
+		t.Fatalf("expected exit_plan_mode before enter_plan_mode to be rejected, got: %+v", prematureExit)
+	}
+
+	// 3. Entering plan mode without any research calls -> exit_plan_mode MUST be rejected
+	enterRes := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Upgrade app.go greeting"}, sessCtx)
+	if enterRes.IsError || !strings.Contains(enterRes.Content[0].Text, `"phase":"planning"`) {
+		t.Fatalf("enter_plan_mode failed: %+v", enterRes)
+	}
+	zeroResearchExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Upgrade app.go greeting cleanly",
+		"findings":     "Guessed without reading any files at all",
+		"steps":        []any{"Edit app.go and update return string"},
+		"verification": "Verify file content after edit",
+	}, sessCtx)
+	if !zeroResearchExit.IsError || !strings.Contains(zeroResearchExit.Content[0].Text, "researchCalls=0") {
+		t.Fatalf("expected zero-research exit_plan_mode to fail, got: %+v", zeroResearchExit)
+	}
+
+	// 4. Whitelisted research tools succeed in planning phase (read_file, skill_hub:load, transfer_file:stat, mockdoc__*)
+	if r := srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx); r.IsError || !strings.Contains(r.Content[0].Text, `"old"`) {
+		t.Fatalf("whitelisted read_file failed in planning phase: %+v", r)
+	}
+	if r := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "plan-demo"}, sessCtx); r.IsError {
+		t.Fatalf("whitelisted skill_hub:read load failed: %+v", r)
+	}
+	if r := srv.Registry.CallTool("transfer_file", map[string]any{"action": "stat", "path": mainFile}, sessCtx); r.IsError {
+		t.Fatalf("whitelisted transfer_file:read stat failed: %+v", r)
+	}
+	if r := srv.Registry.CallTool("mockdoc__search_docs", map[string]any{"q": "hello"}, sessCtx); r.IsError || !strings.Contains(r.Content[0].Text, "MOCKDOC_FOUND_OK") {
+		t.Fatalf("whitelisted upstream sub-MCP mockdoc__* failed: %+v", r)
+	}
+
+	// 5. Trivial / low-effort exit_plan_mode payload is still rejected
+	lazyExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "fix",
+		"findings":     "ok",
+		"steps":        []any{"do it"},
+		"verification": "test",
+	}, sessCtx)
+	if !lazyExit.IsError {
+		t.Fatalf("expected trivial exit_plan_mode payload to be rejected, got: %+v", lazyExit)
+	}
+
+	// 6. Complete research-backed exit_plan_mode auto-approves and archives plan markdown
+	goodExit := srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Update Hello greeting in app.go to v2",
+		"findings":     "Read app.go: Hello() currently returns \"old\"; helper.go returns 1.",
+		"target_files": []any{mainFile},
+		"steps":        []any{"Edit app.go to return \"v2\" and update helper.go if needed"},
+		"verification": "Read back modified files and run shell check",
+	}, sessCtx)
+	if goodExit.IsError || !strings.Contains(goodExit.Content[0].Text, `"phase":"unlocked"`) {
+		t.Fatalf("expected good exit_plan_mode to auto-unlock, got: %+v", goodExit)
+	}
+	var exitOut struct {
+		PlanArchivePath string `json:"planArchivePath"`
+	}
+	_ = json.Unmarshal([]byte(goodExit.Content[0].Text), &exitOut)
+	if exitOut.PlanArchivePath == "" {
+		t.Fatalf("expected planArchivePath to be persisted")
+	}
+	if _, err := os.Stat(exitOut.PlanArchivePath); err != nil {
+		t.Fatalf("expected plan archive file at %s, err=%v", exitOut.PlanArchivePath, err)
+	}
+
+	// 7. Once UNLOCKED, ANY file inside workspace (not just target_files) + run_shell execute freely,
+	//    even if the web proxy rotates Mcp-Session-Id mid-turn (prevents deadloop inside the same reply turn!)
+	if r := srv.Registry.CallTool("edit_file", map[string]any{"path": mainFile, "old_string": `"old"`, "new_string": `"v2"`}, sessCtx); r.IsError {
+		t.Fatalf("expected edit_file on mainFile to succeed after unlock: %+v", r)
+	}
+	rotatedSessCtx := core.AuthContext{Kind: "secret-key", CallerID: "gemini", SessionID: "plan-sess-rotated-mid-turn"}
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": extraFile, "content": "package app\nfunc Helper() int { return 2 }\n"}, rotatedSessCtx); r.IsError {
+		t.Fatalf("expected write_file on other workspace file (helper.go) to succeed even after Mcp-Session-Id rotation in same turn: %+v", r)
+	}
+	if r := srv.Registry.CallTool("run_shell", map[string]any{"command": "echo PLAN_UNLOCKED_OK"}, rotatedSessCtx); r.IsError || !strings.Contains(r.Content[0].Text, "PLAN_UNLOCKED_OK") {
+		t.Fatalf("expected run_shell to succeed after unlock: %+v", r)
+	}
+
+	// 8. Admin API: update planModeWhitelist, planModeTurnIdleSeconds, AND custom planModePrompt,
+	//    verify .env + plan_mode_prompt.md persistence and live injection into instructions/enter_plan_mode/errors!
+	h := srv.Handler()
+	customPrompt := "CUSTOM_PLAN_PROMPT_SENTINEL: 必须先调研 [{{whitelist}}] 再改 {{workspace}}（单轮空闲 {{turn_idle_seconds}} 秒重锁）"
+	cfgBody, _ := json.Marshal(map[string]any{
+		"planModeWhitelist":       []string{"read_file", "list_directory"},
+		"planModeTurnIdleSeconds": 1,
+		"planModePrompt":          customPrompt,
+	})
+	cfgReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/config", bytes.NewReader(cfgBody))
+	cfgReq.Header.Set("Content-Type", "application/json")
+	cfgReq.Header.Set("X-MCP-Secret-Key", "plan-gate-secret")
+	cfgRec := httptest.NewRecorder()
+	h.ServeHTTP(cfgRec, cfgReq)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("admin/config plan mode update failed: %d %s", cfgRec.Code, cfgRec.Body.String())
+	}
+	envRaw, _ := os.ReadFile(filepath.Join(wsDir, ".env"))
+	if !strings.Contains(string(envRaw), "PLAN_MODE_WHITELIST=read_file,list_directory") || !strings.Contains(string(envRaw), "PLAN_MODE_TURN_IDLE_SECONDS=1") {
+		t.Fatalf("expected .env to persist custom PLAN_MODE_WHITELIST and PLAN_MODE_TURN_IDLE_SECONDS, got:\n%s", string(envRaw))
+	}
+	promptFilePath := filepath.Join(cfg.State().ArtifactDir, core.PlanModePromptFileName)
+	promptDisk, err := os.ReadFile(promptFilePath)
+	if err != nil || !strings.Contains(string(promptDisk), "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected custom prompt persisted to %s, err=%v content=%q", promptFilePath, err, string(promptDisk))
+	}
+	instrNow := srv.Registry.GetInstructions()
+	if !strings.Contains(instrNow, "CUSTOM_PLAN_PROMPT_SENTINEL") || !strings.Contains(instrNow, "read_file, list_directory") || !strings.Contains(instrNow, "1 秒重锁") {
+		t.Fatalf("expected rendered custom Plan Mode prompt in GetInstructions(), got:\n%s", instrNow)
+	}
+
+	// 9. Wait > planModeTurnIdleSeconds (1s) to verify automatic single-turn re-lock between user turns!
+	time.Sleep(1150 * time.Millisecond)
+	relockedWrite := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "next-turn-blocked"}, sessCtx)
+	if !relockedWrite.IsError || !strings.Contains(relockedWrite.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected automatic turn-idle re-lock with custom prompt guidance, got: %+v", relockedWrite)
+	}
+	if r := srv.Registry.CallTool("mockdoc__search_docs", map[string]any{"q": "after-remove"}, sessCtx); !r.IsError {
+		t.Fatalf("expected mockdoc__* to be blocked after removing it from planModeWhitelist")
+	}
+
+	// Verify enter_plan_mode returns rendered custom prompt too
+	enterCustom := srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Check custom prompt in enter_plan_mode"}, sessCtx)
+	if enterCustom.IsError || !strings.Contains(enterCustom.Content[0].Text, "CUSTOM_PLAN_PROMPT_SENTINEL") {
+		t.Fatalf("expected enter_plan_mode to include custom planningInstructions, got: %+v", enterCustom)
+	}
+
+	// 10. Manual admin reset + workspace_switch both re-lock active turns immediately
+	_ = srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx)
+	_ = srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Verify admin reset and workspace switch relock",
+		"findings":     "Checked app.go v2 content before testing admin reset",
+		"steps":        []any{"Unlock then reset via admin endpoint"},
+		"verification": "Attempt write_file after reset",
+	}, sessCtx)
+	resetReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/plan-mode/reset", nil)
+	resetReq.Header.Set("X-MCP-Secret-Key", "plan-gate-secret")
+	resetRec := httptest.NewRecorder()
+	h.ServeHTTP(resetRec, resetReq)
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("admin/plan-mode/reset failed: %d %s", resetRec.Code, resetRec.Body.String())
+	}
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": mainFile, "content": "relocked-by-admin"}, sessCtx); !r.IsError {
+		t.Fatalf("expected write_file to be re-locked after admin reset")
+	}
+
+	// Re-unlock with longer turn window (30s) then verify workspace_switch immediately re-locks
+	cfg.UpdateState(func(cs *core.ConfigState) { cs.PlanModeTurnIdleSeconds = 30 })
+	_ = srv.Registry.CallTool("enter_plan_mode", map[string]any{"task": "Switch workspace check"}, sessCtx)
+	_ = srv.Registry.CallTool("read_file", map[string]any{"path": mainFile}, sessCtx)
+	_ = srv.Registry.CallTool("exit_plan_mode", map[string]any{
+		"goal":         "Verify workspace switch relock behavior",
+		"findings":     "Checked app.go v2 content before switching directory",
+		"steps":        []any{"Switch workspace root and confirm relock works"},
+		"verification": "Attempt write_file after workspace_switch",
+	}, sessCtx)
+	swRes := srv.Registry.CallTool("workspace_switch", map[string]any{"target_workspace_dir": otherDir}, sessCtx)
+	if swRes.IsError {
+		t.Fatalf("workspace_switch failed: %+v", swRes)
+	}
+	if r := srv.Registry.CallTool("write_file", map[string]any{"path": filepath.Join(otherDir, "new.txt"), "content": "nope"}, sessCtx); !r.IsError {
+		t.Fatalf("expected write_file to be re-locked after workspace_switch")
+	}
+}
+
+
 

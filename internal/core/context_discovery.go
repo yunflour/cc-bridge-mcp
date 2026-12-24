@@ -312,6 +312,10 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 			"- Whenever ANY file, command, sub-MCP call, or directory switch touches a path OUTSIDE Workspace Roots, call `external_fs`, `external_shell`, `external_sub_mcp`, or `workspace_switch` so Google Gemini's chat UI natively prompts the user for approval.\n")
 	}
 
+	if s.PlanModeGate {
+		sb.WriteString("\n[Mandatory Plan Mode Gate Policy — Server-Enforced]\n" + RenderPlanModePrompt(s) + "\n")
+	}
+
 	if guidePath, guideText := DiscoverGuideFile(s); guideText != "" {
 		sb.WriteString(fmt.Sprintf("\nPriority global instruction (%s):\n%s\n", guidePath, guideText))
 	}

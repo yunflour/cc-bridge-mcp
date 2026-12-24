@@ -47,6 +47,7 @@ type Router struct {
 	upstreams      *mcpclient.Manager
 	masking        *masking.Manager
 	localTLS       *core.LocalTLSManager
+	planGate       *tools.PlanGateManager
 	onToolsChanged func()
 
 	slowMu         sync.RWMutex
@@ -105,6 +106,11 @@ func (u *Router) SetMasking(m *masking.Manager) {
 // SetLocalTLS attaches a local TLS manager to the UI router.
 func (u *Router) SetLocalTLS(m *core.LocalTLSManager) {
 	u.localTLS = m
+}
+
+// SetPlanGate attaches the code-level Plan Mode hard gate manager to the UI router.
+func (u *Router) SetPlanGate(pg *tools.PlanGateManager) {
+	u.planGate = pg
 }
 
 func (u *Router) refreshAdminSlowCache() {
@@ -470,6 +476,16 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"collabNodes":    core.ListCollabNodes(s.ArtifactDir),
 			"upstreamMcp":    u.upstreams.Summary(),
 			"masking":        u.maskingStatePayload(),
+			"planMode": map[string]any{
+				"enabled":          s.PlanModeGate,
+				"whitelist":        s.PlanModeWhitelist,
+				"defaultWhitelist": core.DefaultPlanModeWhitelist(),
+				"turnIdleSeconds":  s.PlanModeTurnIdleSeconds,
+				"prompt":           s.PlanModePrompt,
+				"defaultPrompt":    core.DefaultPlanModePrompt(),
+				"isCustomPrompt":   strings.TrimSpace(s.PlanModePrompt) != "" && strings.TrimSpace(s.PlanModePrompt) != strings.TrimSpace(core.DefaultPlanModePrompt()),
+				"runtime":          u.planGate.Summary(s),
+			},
 			"permissions": map[string]bool{
 				"allowWrites":          s.AllowWrites,
 				"allowShell":           s.AllowShell,
@@ -481,6 +497,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				"geminiNativeApproval": s.GeminiNativeApproval,
 				"autoSyncClaudeMcp":    s.AutoSyncClaudeMCP,
 				"autoEnableSkills":     s.AutoEnableSkills,
+				"planModeGate":         s.PlanModeGate,
 			},
 			"recentEvents": u.audit.Recent(120),
 			"runtimeLogs":  core.RecentRuntimeLogs(200),
@@ -501,10 +518,14 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			HideTaskWindows   *bool           `json:"hideTaskWindows"`
 			DebugMode         *bool           `json:"debugMode"`
 			UILanguage        *string         `json:"uiLanguage"`
-			LocalHTTPS        *bool           `json:"localHttps"`
-			LocalTLSCert      *string         `json:"localTlsCert"`
-			LocalTLSKey       *string         `json:"localTlsKey"`
-			LocalTLSHosts     *string         `json:"localTlsHosts"`
+			LocalHTTPS              *bool     `json:"localHttps"`
+			LocalTLSCert            *string   `json:"localTlsCert"`
+			LocalTLSKey             *string   `json:"localTlsKey"`
+			LocalTLSHosts           *string   `json:"localTlsHosts"`
+			PlanModeWhitelist       *[]string `json:"planModeWhitelist"`
+			PlanModeTurnIdleSeconds *int      `json:"planModeTurnIdleSeconds"`
+			PlanModeIdleMinutes     *int      `json:"planModeIdleMinutes"`
+			PlanModePrompt          *string   `json:"planModePrompt"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -545,6 +566,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		syncMcpWanted := false
+		resetPlanGate := false
 		u.config.UpdateState(func(st *core.ConfigState) {
 			if body.Permissions != nil {
 				if v, ok := body.Permissions["allowWrites"]; ok {
@@ -580,6 +602,37 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				if v, ok := body.Permissions["autoEnableSkills"]; ok {
 					st.AutoEnableSkills = v
 				}
+				if v, ok := body.Permissions["planModeGate"]; ok {
+					if v && !st.PlanModeGate {
+						resetPlanGate = true
+					}
+					st.PlanModeGate = v
+				}
+			}
+			if body.PlanModeWhitelist != nil {
+				wl := core.NormalizePlanModeWhitelist(*body.PlanModeWhitelist)
+				if len(wl) == 0 {
+					wl = core.DefaultPlanModeWhitelist()
+				}
+				st.PlanModeWhitelist = wl
+			}
+			if body.PlanModeTurnIdleSeconds != nil {
+				secs := *body.PlanModeTurnIdleSeconds
+				if secs < 1 {
+					secs = core.DefaultPlanModeTurnIdleSecs
+				} else if secs > 7200 {
+					secs = 7200
+				}
+				st.PlanModeTurnIdleSeconds = secs
+			} else if body.PlanModeIdleMinutes != nil {
+				mins := *body.PlanModeIdleMinutes
+				secs := mins * 60
+				if secs < 1 {
+					secs = core.DefaultPlanModeTurnIdleSecs
+				} else if secs > 7200 {
+					secs = 7200
+				}
+				st.PlanModeTurnIdleSeconds = secs
 			}
 			if body.AllowedRoots != nil {
 				st.AllowedRoots = normalizedRoots
@@ -636,6 +689,15 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				st.LocalTLSHosts = hosts
 			}
 		})
+		if resetPlanGate && u.planGate != nil {
+			u.planGate.ResetAll()
+		}
+		if body.PlanModePrompt != nil {
+			if err := u.config.SavePlanModePrompt(*body.PlanModePrompt); err != nil {
+				core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
+				return
+			}
+		}
 		if syncMcpWanted && u.upstreams != nil {
 			go u.upstreams.SyncClaudeCodeServers()
 		}
@@ -687,6 +749,17 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			resp["localTls"] = tlsStatus
 		}
 		core.SendJSON(w, http.StatusOK, resp, nil)
+
+	case r.Method == http.MethodPost && p == "/api/ui/admin/plan-mode/reset":
+		cleared := 0
+		if u.planGate != nil {
+			cleared = u.planGate.ResetAll()
+		}
+		core.SendJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"resetSessions":  cleared,
+			"runtime":        u.planGate.Summary(u.config.State()),
+		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/tls/ca.crt":
 		if u.localTLS == nil {

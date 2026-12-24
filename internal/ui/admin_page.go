@@ -925,6 +925,45 @@ tr:hover td{background:var(--surface-2)}
         </div>
 
         <div class="card">
+          <div class="card-h">
+            <div>
+              <h3>Plan Mode 提示词、调研工具白名单与单轮锁状态</h3>
+              <span class="sub">开启强制先规划后：仅放行下方白名单工具调研，通过 exit_plan_mode 校验后本轮回复内不重复上锁；停顿超过间隔秒数后下一轮新消息自动重锁</span>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn sm" onclick="resetPlanModeSessions()" title="将所有已解锁的 AI 立即重新上锁">立即重新上锁</button>
+              <button type="button" class="btn sm" onclick="restoreDefaultPlanWhitelist()">恢复默认白名单</button>
+              <button type="button" class="btn sm" onclick="restoreDefaultPlanPrompt()">恢复默认提示词</button>
+            </div>
+          </div>
+          <div class="card-b">
+            <div class="hint-bar" id="planModeStatusBar" style="margin-top:0;margin-bottom:12px">
+              <span id="planModeStatusText">Plan Mode 门禁：加载中...</span>
+            </div>
+            <div class="kv-label" style="margin-bottom:8px">内置调研工具白名单（勾选即可在规划锁定期间放行）</div>
+            <div id="planWhitelistBuiltinChips" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px"></div>
+            <div class="form-grid" style="align-items:start">
+              <div>
+                <div class="kv-label">自定义 / 子 MCP 白名单规则（逗号或换行分隔，支持 <span class="mono">exa__*</span>、<span class="mono">parallel__*</span>、<span class="mono">*__*</span> 通配）</div>
+                <textarea id="planWhitelistExtraInput" class="textarea mono" style="min-height:66px" placeholder="exa__*, parallel__*, duckduckgo__*, context7__*"></textarea>
+              </div>
+              <div>
+                <div class="kv-label">单轮回复结束自动重锁间隔（秒，默认 45 秒）</div>
+                <input id="planTurnIdleSecondsInput" class="input mono" type="number" min="1" max="7200" value="45" />
+                <div style="font-size:12px;color:var(--text-3);margin-top:6px">AI 在同一轮回复的连续工具调用中保持解锁不死循环；回复结束停顿超过该秒数后自动重新上锁，确保你下一条新消息重新触发规划。</div>
+              </div>
+            </div>
+            <div style="margin-top:14px">
+              <div class="kv-label">Plan Mode 提示词模板（支持 <span class="mono">{{whitelist}}</span>、<span class="mono">{{workspace}}</span>、<span class="mono">{{turn_idle_seconds}}</span> 动态变量；留空保存即恢复默认）</div>
+              <textarea id="planModePromptInput" class="textarea mono" style="min-height:140px;margin-top:6px" placeholder="自定义 Plan Mode 规划约束提示词..."></textarea>
+            </div>
+            <div class="btn-group" style="margin-top:12px">
+              <button type="button" class="btn primary" id="planWhitelistSaveBtn" onclick="savePlanModeConfig()">保存 Plan Mode 配置</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
           <div class="card-h"><h3>文件与命令</h3><span class="sub">影响代码编辑与终端执行能力</span></div>
           <div class="card-b" id="permGroupCore"></div>
         </div>
@@ -1951,6 +1990,7 @@ const state = {
 const permGroups = {
   gemini: [
     { key: 'geminiNativeApproval', title: 'Google Gemini 原生平台审批（越界自动拦截）', env: 'GEMINI_NATIVE_APPROVAL', desc: '开启后：授权工作目录内的读写、命令、Skill 与子 MCP 免确认自动执行；任何越出工作目录的操作将强制转交 external_* / workspace_switch 工具，直接在 Google Gemini 聊天界面弹出确认卡片审批，Windows 本机零弹窗。' },
+    { key: 'planModeGate', title: '强制先规划模式（Plan Mode 代码级硬门禁）', env: 'PLAN_MODE_GATE', desc: '开启后：服务端代码层拦截所有未规划的写入/编辑/终端命令，强制 AI 先调用 enter_plan_mode 并使用下方调研白名单工具核实代码，提交结构化 exit_plan_mode 计划通过校验后自动解锁本轮工作区修改权限。' },
     { key: 'autoSyncClaudeMcp', title: 'Claude Code 子 MCP 零配置自动同步', env: 'AUTO_SYNC_CLAUDE_MCP', desc: '自动扫描并挂载工作区 .mcp.json、~/.claude.json（含项目级配置）及已安装 Claude 插件中的子 MCP 服务。' },
     { key: 'autoEnableSkills', title: '本地 Skills 自动启用', env: 'AUTO_ENABLE_SKILLS', desc: '自动启用工作区 .claude/skills、插件技能与全局 ~/.claude/skills，新增技能无需手动勾选即可被按需读取。' }
   ],
@@ -2583,6 +2623,137 @@ async function stopTunnel() {
   }
 }
 
+const planBuiltinToolOptions = [
+  { id: 'claude_env', label: 'claude_env（环境与规则）' },
+  { id: 'read_file', label: 'read_file（读文件）' },
+  { id: 'list_directory', label: 'list_directory（列目录）' },
+  { id: 'search_files', label: 'search_files（搜文件/内容）' },
+  { id: 'code_diagnostics', label: 'code_diagnostics（代码诊断）' },
+  { id: 'skill_hub:read', label: 'skill_hub:read（读技能/文档）' },
+  { id: 'transfer_file:read', label: 'transfer_file:read（只读文件校验）' },
+  { id: 'batch_run', label: 'batch_run（批量调研）' },
+  { id: 'local_skills', label: 'local_skills（技能目录）' },
+  { id: 'take_screenshot', label: 'take_screenshot（桌面截图）' },
+  { id: 'computer_status', label: 'computer_status（设备状态）' },
+  { id: 'localmcp_info', label: 'localmcp_info（服务只读信息）' },
+  { id: 'desktop_inspect', label: 'desktop_inspect（窗口树查看）' },
+  { id: 'agent_list', label: 'agent_list（会话与引擎只读）' }
+];
+const planBuiltinToolSet = new Set(planBuiltinToolOptions.map(x => x.id));
+
+function renderPlanModePanel() {
+  const pm = state.data?.planMode || {};
+  const enabled = !!(state.data?.permissions?.planModeGate ?? pm.enabled);
+  const wl = Array.isArray(pm.whitelist) && pm.whitelist.length ? pm.whitelist : (pm.defaultWhitelist || []);
+  const wlSet = new Set(wl.map(x => String(x).toLowerCase()));
+  const rt = pm.runtime || {};
+
+  const statusTextEl = document.getElementById('planModeStatusText');
+  if (statusTextEl) {
+    if (!enabled) {
+      statusTextEl.textContent = t('当前门禁未开启：所有工具按上方权限直接执行。可随时开启上方「强制先规划模式」开关以拦截未规划的写入与命令。');
+    } else {
+      const cnt = Number(rt.activeSessions || 0);
+      const phaseMap = { locked: '已上锁（等待规划）', planning: '规划调研中', unlocked: '已通过计划校验解锁' };
+      const phaseLabel = phaseMap[rt.latestPhase] || '等待会话接入';
+      const extraGoal = rt.latestPlanGoal ? (' · 最近计划：' + rt.latestPlanGoal) : '';
+      statusTextEl.textContent = t('门禁已启用 · 活跃会话：{0} · 最新状态：{1}（调研次数：{2}）{3}', cnt, t(phaseLabel), Number(rt.latestResearchCalls || 0), extraGoal);
+    }
+  }
+
+  const chipsEl = document.getElementById('planWhitelistBuiltinChips');
+  if (chipsEl) {
+    chipsEl.innerHTML = planBuiltinToolOptions.map(opt => {
+      const checked = wlSet.has(opt.id);
+      return '<label style="display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border:1px solid var(--border);border-radius:8px;font-size:12.5px;cursor:pointer;background:' + (checked ? 'var(--bg-soft)' : 'transparent') + '">' +
+        '<input type="checkbox" class="plan-wl-builtin" value="' + esc(opt.id) + '"' + (checked ? ' checked' : '') + ' />' +
+        '<span class="mono" style="font-size:12px">' + esc(t(opt.label)) + '</span>' +
+      '</label>';
+    }).join('');
+  }
+
+  const extraRules = wl.filter(r => !planBuiltinToolSet.has(String(r).toLowerCase()));
+  const extraEl = document.getElementById('planWhitelistExtraInput');
+  if (extraEl && document.activeElement !== extraEl) {
+    extraEl.value = extraRules.join(', ');
+  }
+  const idleEl = document.getElementById('planTurnIdleSecondsInput');
+  if (idleEl && document.activeElement !== idleEl) {
+    idleEl.value = String(pm.turnIdleSeconds || 45);
+  }
+  const promptEl = document.getElementById('planModePromptInput');
+  if (promptEl && document.activeElement !== promptEl) {
+    promptEl.value = pm.prompt || pm.defaultPrompt || '';
+  }
+}
+
+async function savePlanModeConfig() {
+  const btn = document.getElementById('planWhitelistSaveBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const selected = Array.from(document.querySelectorAll('.plan-wl-builtin:checked')).map(el => el.value);
+    const extraRaw = (document.getElementById('planWhitelistExtraInput')?.value || '').trim();
+    const extra = extraRaw ? extraRaw.split(/[,;\r\n]+/).map(s => s.trim()).filter(Boolean) : [];
+    const merged = [...selected, ...extra];
+    const turnIdleSeconds = Math.max(1, Math.min(7200, Number(document.getElementById('planTurnIdleSecondsInput')?.value || 45)));
+    const planModePrompt = document.getElementById('planModePromptInput')?.value ?? '';
+    await api('/api/ui/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planModeWhitelist: merged, planModeTurnIdleSeconds: turnIdleSeconds, planModePrompt })
+    });
+    await loadAll(false);
+    toast('Plan Mode 提示词与白名单配置已保存');
+  } catch (err) {
+    toast(err.message || '保存配置失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function restoreDefaultPlanWhitelist() {
+  const defs = state.data?.planMode?.defaultWhitelist || [];
+  if (!defs.length) return;
+  try {
+    await api('/api/ui/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planModeWhitelist: defs, planModeTurnIdleSeconds: 45 })
+    });
+    await loadAll(false);
+    toast('已恢复默认调研工具白名单');
+  } catch (err) {
+    toast(err.message || '恢复失败', true);
+  }
+}
+
+async function restoreDefaultPlanPrompt() {
+  const defPrompt = state.data?.planMode?.defaultPrompt || '';
+  try {
+    await api('/api/ui/admin/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ planModePrompt: '' })
+    });
+    const promptEl = document.getElementById('planModePromptInput');
+    if (promptEl) promptEl.value = defPrompt;
+    await loadAll(false);
+    toast('已恢复默认 Plan Mode 提示词');
+  } catch (err) {
+    toast(err.message || '恢复提示词失败', true);
+  }
+}
+
+async function resetPlanModeSessions() {
+  try {
+    const res = await api('/api/ui/admin/plan-mode/reset', { method: 'POST' });
+    await loadAll(false);
+    toast(t('已将 {0} 个活跃会话重新上锁，下次写入需先重新规划', Number(res?.resetSessions || 0)));
+  } catch (err) {
+    toast(err.message || '重置失败', true);
+  }
+}
+
 function renderPermissions() {
   const perms = state.data?.permissions || {};
   const renderList = (items) => items.map(item => {
@@ -2603,6 +2774,7 @@ function renderPermissions() {
   if (gemEl) gemEl.innerHTML = renderList(permGroups.gemini);
   document.getElementById('permGroupCore').innerHTML = renderList(permGroups.core);
   document.getElementById('permGroupDesktop').innerHTML = renderList(permGroups.desktop);
+  renderPlanModePanel();
 
   const presetKey = detectPermPreset(perms);
   document.querySelectorAll('#permPresetGroup button[data-preset]').forEach(btn => {

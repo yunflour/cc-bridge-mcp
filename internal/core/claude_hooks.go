@@ -189,7 +189,8 @@ func SummarizeClaudeToolHooks(s ConfigState) ClaudeHooksSummary {
 func ShouldSkipToolHooks(mcpToolName string) bool {
 	switch mcpToolName {
 	case "claude_env", "localmcp_info", "computer_status", "gemini_bootstrap",
-		"local_skills", "batch_run", "agent_list":
+		"local_skills", "batch_run", "agent_list",
+		"enter_plan_mode", "exit_plan_mode":
 		return true
 	default:
 		return false

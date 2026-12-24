@@ -94,6 +94,12 @@ func buildClaudeBridgeTools(
 					"primaryWorkspaceRoot": snap.PrimaryWorkspaceRoot,
 					"workspaceRoots":       snap.WorkspaceRoots,
 					"geminiNativeApproval": s.GeminiNativeApproval,
+					"planModeGate": map[string]any{
+						"enabled":          s.PlanModeGate,
+						"allowedWhitelist": effectivePlanWhitelist(s),
+						"turnIdleSeconds":  s.PlanModeTurnIdleSeconds,
+						"prompt":           core.RenderPlanModePrompt(s),
+					},
 					"runtimeCapabilities": map[string]any{
 						"toolHooks":       hooksSummary,
 						"persistentShell": "run_shell & external_shell support stateful interactive sessions (pass session_id='main' to keep cwd/env/conda across calls) and non-blocking background tasks (pass background=true, then manage with action='poll'|'send_input'|'kill'|'list_sessions' + session_id; pass command=':' when outer connector schema requires command).",
@@ -664,6 +670,9 @@ func buildClaudeBridgeTools(
 					cs.AllowedRoots = nextRoots
 				})
 				_ = cfg.PersistToEnv()
+				if reg := getRegistry(); reg != nil && reg.PlanGate() != nil {
+					reg.PlanGate().ResetAll()
+				}
 				if upstreams != nil {
 					upstreams.SyncClaudeCodeServers()
 				}

@@ -76,6 +76,7 @@ func New(cfg *core.RuntimeConfig) *Server {
 	})
 	s.UIRouter.SetMasking(s.Masking)
 	s.UIRouter.SetLocalTLS(s.LocalTLS)
+	s.UIRouter.SetPlanGate(s.Registry.PlanGate())
 	s.Upstreams.StartAll()
 	time.AfterFunc(2500*time.Millisecond, core.ReclaimOSMemory)
 	return s

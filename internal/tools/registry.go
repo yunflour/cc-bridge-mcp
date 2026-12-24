@@ -40,6 +40,7 @@ var (
 	androidHiddenTools = map[string]struct{}{
 		"code_diagnostics": {}, "local_skills": {},
 		"claude_env": {}, "skill_hub": {}, "batch_run": {},
+		"enter_plan_mode": {}, "exit_plan_mode": {},
 		"external_sub_mcp": {}, "workspace_switch": {},
 		"agent_list": {}, "agent_project": {}, "agent_register": {},
 		"agent_dispatch": {}, "agent_result": {}, "agent_notify": {},
@@ -65,6 +66,8 @@ var (
 		"search_files":     {},
 		"local_skills":     {},
 		"claude_env":       {},
+		"enter_plan_mode":  {},
+		"exit_plan_mode":   {},
 		"skill_hub":        {},
 		"batch_run":        {},
 		"run_shell":        {},
@@ -72,6 +75,8 @@ var (
 	}
 	orderedToolNames = []string{
 		"claude_env",
+		"enter_plan_mode",
+		"exit_plan_mode",
 		"computer_status",
 		"gemini_bootstrap",
 		"localmcp_info",
@@ -127,6 +132,7 @@ type Registry struct {
 	upstreams      *mcpclient.Manager
 	masking        *masking.Manager
 	shellSessions  *ShellSessionManager
+	planGate       *PlanGateManager
 	byName         map[string]ToolDef
 	ordered        []ToolDef
 	syncMu         sync.Mutex
@@ -147,6 +153,11 @@ func (r *Registry) Close() {
 	}
 }
 
+// PlanGate returns the code-level Plan Mode hard gate manager for this registry.
+func (r *Registry) PlanGate() *PlanGateManager {
+	return r.planGate
+}
+
 // NewRegistry constructs the MCP Registry.
 func NewRegistry(
 	cfg *core.RuntimeConfig,
@@ -158,17 +169,20 @@ func NewRegistry(
 	onToolsChanged func(),
 ) *Registry {
 	shellSessions := NewShellSessionManager()
+	planGate := NewPlanGateManager()
 	reg := &Registry{
 		config:        cfg,
 		audit:         audit,
 		upstreams:     upstreams,
 		shellSessions: shellSessions,
+		planGate:      planGate,
 		seenBySession: make(map[string]string),
 		sessionCalls:  make(map[string]int),
 		seenByCaller:  make(map[string]claudeCallerSyncState),
 	}
-	all := make([]ToolDef, 0, 42)
+	all := make([]ToolDef, 0, 44)
 	all = append(all, buildClaudeBridgeTools(cfg, auth, upstreams, shellSessions, func() *Registry { return reg }, onToolsChanged)...)
+	all = append(all, buildPlanModeTools(cfg, planGate)...)
 	all = append(all, buildSystemTools(cfg, auth, audit, hub, proxy, shellSessions, onToolsChanged)...)
 	all = append(all, buildFilesystemTools(cfg, auth)...)
 	all = append(all, buildWindowsGuiTools(cfg, auth)...)
@@ -329,6 +343,20 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 	}
 	s := r.config.State()
 
+	// Code-level Plan Mode hard gate check before any built-in or upstream tool executes.
+	if err := r.planGate.CheckBeforeCall(s, name, args, authCtx); err != nil {
+		if r.audit != nil {
+			r.audit.Record(core.AuditEvent{
+				Tool:       name,
+				OK:         false,
+				AuthKind:   authCtx.Kind,
+				DurationMs: time.Since(started).Milliseconds(),
+				Caller:     authCtx.CallerID,
+			})
+		}
+		return core.ErrorResult(err)
+	}
+
 	t, ok := r.byName[name]
 	if !ok {
 		if r.upstreams != nil {
@@ -364,6 +392,7 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 				if r.masking != nil {
 					res, _, _ = r.masking.MaskToolResult(name, res)
 				}
+				r.planGate.TouchAfterCall(r.config.State(), authCtx)
 				r.audit.Record(core.AuditEvent{
 					Tool:       name,
 					OK:         !res.IsError,
@@ -419,6 +448,7 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 	if r.masking != nil {
 		res, _, _ = r.masking.MaskToolResult(name, res)
 	}
+	r.planGate.TouchAfterCall(r.config.State(), authCtx)
 	r.audit.Record(core.AuditEvent{
 		Tool:       name,
 		OK:         !res.IsError,

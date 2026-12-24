@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the cc-bridge-mcp release version.
-const Version = "0.3.6"
+const Version = "0.3.7"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
@@ -35,6 +35,146 @@ var defaultSafeExecutables = []string{
 	"npm", "npm.cmd", "npx", "npx.cmd", "python", "python.exe",
 	"python3", "python3.exe", "go", "go.exe", "rg", "rg.exe",
 	"sed", "where", "where.exe", "ipconfig", "tasklist",
+}
+
+var defaultPlanModeWhitelist = []string{
+	"claude_env",
+	"computer_status",
+	"gemini_bootstrap",
+	"localmcp_info",
+	"list_directory",
+	"read_file",
+	"search_files",
+	"code_diagnostics",
+	"local_skills",
+	"skill_hub:read",
+	"transfer_file:read",
+	"batch_run",
+	"take_screenshot",
+	"exa__*",
+	"parallel__*",
+	"duckduckgo__*",
+	"context7__*",
+}
+
+// DefaultPlanModeWhitelist returns a copy of the default research tool whitelist used while Plan Mode Gate is locked/planning.
+func DefaultPlanModeWhitelist() []string {
+	return append([]string(nil), defaultPlanModeWhitelist...)
+}
+
+// NormalizePlanModeWhitelist trims, lowercases, and deduplicates Plan Mode whitelist rules.
+func NormalizePlanModeWhitelist(items []string) []string {
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, raw := range items {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		}) {
+			s := strings.ToLower(strings.TrimSpace(part))
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func parsePlanModeWhitelist(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return DefaultPlanModeWhitelist()
+	}
+	list := NormalizePlanModeWhitelist([]string{raw})
+	if len(list) == 0 {
+		return DefaultPlanModeWhitelist()
+	}
+	return list
+}
+
+const (
+	PlanModePromptFileName       = "plan_mode_prompt.md"
+	DefaultPlanModeTurnIdleSecs  = 45
+)
+
+const defaultPlanModePromptTemplate = `- Code-level Plan Mode Gate is ACTIVE (Primary Workspace: {{workspace}}). All write, edit, patch, and shell tools are HARD-BLOCKED until you complete a research-backed plan.
+- For pure Q&A or code reading, you can freely use whitelisted research tools directly: {{whitelist}}.
+- Before making ANY file edit or running shell commands, you MUST strictly follow this 3-step workflow:
+  1. Call enter_plan_mode(task=...) to lock into planning state.
+  2. Use whitelisted research tools (at least 1 real call) to inspect existing files, symbols, and configs—NEVER guess or rush into editing blindly.
+  3. Call exit_plan_mode(goal, findings, target_files, steps, verification) with concrete research findings and implementation steps. Once validated, the server AUTOMATICALLY unlocks all workspace write and shell tools for the rest of THIS reply turn (do NOT re-enter plan mode while finishing the current turn).
+- After you finish replying to the user and stay idle for {{turn_idle_seconds}} seconds, the gate automatically re-locks so the user's next message starts fresh with research and planning.`
+
+// DefaultPlanModePrompt returns the built-in default Plan Mode prompt template (supporting {{whitelist}}, {{workspace}}, {{turn_idle_seconds}}).
+func DefaultPlanModePrompt() string {
+	return defaultPlanModePromptTemplate
+}
+
+func loadPlanModePrompt(artifactDir string) string {
+	if strings.TrimSpace(artifactDir) == "" {
+		return DefaultPlanModePrompt()
+	}
+	raw, err := os.ReadFile(filepath.Join(artifactDir, PlanModePromptFileName))
+	if err != nil {
+		return DefaultPlanModePrompt()
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return DefaultPlanModePrompt()
+	}
+	return trimmed
+}
+
+// RenderPlanModePrompt renders the effective Plan Mode prompt (custom or default) with live placeholders expanded.
+func RenderPlanModePrompt(s ConfigState) string {
+	tpl := strings.TrimSpace(s.PlanModePrompt)
+	if tpl == "" {
+		tpl = DefaultPlanModePrompt()
+	}
+	wl := s.PlanModeWhitelist
+	if len(wl) == 0 {
+		wl = DefaultPlanModeWhitelist()
+	}
+	secs := s.PlanModeTurnIdleSeconds
+	if secs <= 0 {
+		secs = DefaultPlanModeTurnIdleSecs
+	}
+	ws := PrimaryWorkspaceRoot(s)
+	if ws == "" {
+		ws = s.Cwd
+	}
+	rep := strings.NewReplacer(
+		"{{whitelist}}", strings.Join(wl, ", "),
+		"{{workspace}}", ws,
+		"{{turn_idle_seconds}}", strconv.Itoa(secs),
+	)
+	return rep.Replace(tpl)
+}
+
+func clampPlanModeTurnIdleSeconds(v int) int {
+	if v < 1 {
+		return DefaultPlanModeTurnIdleSecs
+	}
+	if v > 7200 {
+		return 7200
+	}
+	return v
+}
+
+func parsePlanModeTurnIdleSeconds(merged map[string]string) int {
+	if v := strings.TrimSpace(merged["PLAN_MODE_TURN_IDLE_SECONDS"]); v != "" {
+		return clampPlanModeTurnIdleSeconds(parseIntEnv(v, DefaultPlanModeTurnIdleSecs))
+	}
+	if v := strings.TrimSpace(merged["PLAN_MODE_IDLE_MINUTES"]); v != "" {
+		mins := parseIntEnv(v, 0)
+		if mins > 0 {
+			return clampPlanModeTurnIdleSeconds(mins * 60)
+		}
+	}
+	return DefaultPlanModeTurnIdleSecs
 }
 
 // Capabilities exposes enabled permission flags.
@@ -54,6 +194,7 @@ type Capabilities struct {
 	GeminiNativeApproval  bool `json:"geminiNativeApproval"`
 	AutoSyncClaudeMCP     bool `json:"autoSyncClaudeMcp"`
 	ClaudeHooks           bool `json:"claudeHooks"`
+	PlanModeGate          bool `json:"planModeGate"`
 }
 
 // ConfigState holds the live runtime configuration.
@@ -125,6 +266,10 @@ type ConfigState struct {
 	AutoSyncClaudeMCP       bool
 	AutoEnableSkills        bool
 	EnableClaudeHooks       bool
+	PlanModeGate            bool
+	PlanModeWhitelist       []string
+	PlanModeTurnIdleSeconds int
+	PlanModePrompt          string
 	ControlPin              string
 	RequireOAuthApprovalPin bool
 	OAuthTokenTTLSeconds    int
@@ -820,6 +965,10 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			AutoSyncClaudeMCP:       merged["AUTO_SYNC_CLAUDE_MCP"] == "1" || strings.EqualFold(strings.TrimSpace(merged["AUTO_SYNC_CLAUDE_MCP"]), "true"),
 			AutoEnableSkills:        merged["AUTO_ENABLE_SKILLS"] == "1" || strings.EqualFold(strings.TrimSpace(merged["AUTO_ENABLE_SKILLS"]), "true"),
 			EnableClaudeHooks:       strings.TrimSpace(merged["ENABLE_CLAUDE_HOOKS"]) != "0" && !strings.EqualFold(strings.TrimSpace(merged["ENABLE_CLAUDE_HOOKS"]), "false"),
+			PlanModeGate:            merged["PLAN_MODE_GATE"] == "1" || strings.EqualFold(strings.TrimSpace(merged["PLAN_MODE_GATE"]), "true"),
+			PlanModeWhitelist:       parsePlanModeWhitelist(merged["PLAN_MODE_WHITELIST"]),
+			PlanModeTurnIdleSeconds: parsePlanModeTurnIdleSeconds(merged),
+			PlanModePrompt:          loadPlanModePrompt(artifactDir),
 			ControlPin:              merged["LOCAL_CONTROL_PIN"],
 			RequireOAuthApprovalPin: merged["OAUTH_REQUIRE_APPROVAL_PIN"] == "1",
 			OAuthTokenTTLSeconds:    parseIntEnv(merged["OAUTH_TOKEN_TTL_SECONDS"], 2592000),
@@ -849,6 +998,7 @@ func (rc *RuntimeConfig) State() ConfigState {
 	cp.DisabledSkills = append([]string(nil), rc.state.DisabledSkills...)
 	cp.PinnedSkills = append([]string(nil), rc.state.PinnedSkills...)
 	cp.DisabledSessionEngines = append([]string(nil), rc.state.DisabledSessionEngines...)
+	cp.PlanModeWhitelist = append([]string(nil), rc.state.PlanModeWhitelist...)
 	return cp
 }
 
@@ -978,6 +1128,25 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	} else {
 		rc.state.EnableClaudeHooks = true
 	}
+	if v, ok := pick("PLAN_MODE_GATE"); ok {
+		rc.state.PlanModeGate = strings.TrimSpace(v) == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	if v, ok := pick("PLAN_MODE_WHITELIST"); ok {
+		rc.state.PlanModeWhitelist = parsePlanModeWhitelist(v)
+	} else if len(rc.state.PlanModeWhitelist) == 0 {
+		rc.state.PlanModeWhitelist = DefaultPlanModeWhitelist()
+	}
+	if v, ok := pick("PLAN_MODE_TURN_IDLE_SECONDS"); ok && strings.TrimSpace(v) != "" {
+		rc.state.PlanModeTurnIdleSeconds = clampPlanModeTurnIdleSeconds(parseIntEnv(v, DefaultPlanModeTurnIdleSecs))
+	} else if v, ok := pick("PLAN_MODE_IDLE_MINUTES"); ok && strings.TrimSpace(v) != "" {
+		mins := parseIntEnv(v, 0)
+		if mins > 0 {
+			rc.state.PlanModeTurnIdleSeconds = clampPlanModeTurnIdleSeconds(mins * 60)
+		}
+	} else if rc.state.PlanModeTurnIdleSeconds <= 0 {
+		rc.state.PlanModeTurnIdleSeconds = DefaultPlanModeTurnIdleSecs
+	}
+	rc.state.PlanModePrompt = loadPlanModePrompt(rc.state.ArtifactDir)
 	rc.state.ControlPin = pickVal("LOCAL_CONTROL_PIN")
 	rc.state.RequireOAuthApprovalPin = pickVal("OAUTH_REQUIRE_APPROVAL_PIN") == "1"
 	rc.state.PublicMcpURL = strings.TrimSpace(pickVal("PUBLIC_MCP_URL"))
@@ -1125,6 +1294,7 @@ func (rc *RuntimeConfig) Capabilities() Capabilities {
 		GeminiNativeApproval:  s.GeminiNativeApproval,
 		AutoSyncClaudeMCP:     s.AutoSyncClaudeMCP,
 		ClaudeHooks:           s.EnableClaudeHooks,
+		PlanModeGate:          s.PlanModeGate,
 	}
 }
 
@@ -1331,6 +1501,37 @@ func boolEnvStr(b bool) string {
 	return "0"
 }
 
+// SavePlanModePrompt persists a custom Plan Mode prompt template into <ArtifactDir>/plan_mode_prompt.md.
+// Passing an empty string or the default template deletes the custom override file and restores the default prompt.
+func (rc *RuntimeConfig) SavePlanModePrompt(custom string) error {
+	trimmed := strings.TrimSpace(custom)
+	isDefault := trimmed == "" || trimmed == strings.TrimSpace(DefaultPlanModePrompt())
+
+	rc.mu.Lock()
+	artDir := rc.state.ArtifactDir
+	if isDefault {
+		rc.state.PlanModePrompt = DefaultPlanModePrompt()
+	} else {
+		rc.state.PlanModePrompt = trimmed
+	}
+	rc.mu.Unlock()
+
+	if strings.TrimSpace(artDir) == "" {
+		return nil
+	}
+	promptPath := filepath.Join(artDir, PlanModePromptFileName)
+	if isDefault {
+		if err := os.Remove(promptPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(artDir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(promptPath, []byte(trimmed+"\n"), 0o600)
+}
+
 // PersistToEnv writes current mutable runtime configuration back to EnvFilePath
 // while preserving any custom user-defined keys already present in the .env file.
 func (rc *RuntimeConfig) PersistToEnv() error {
@@ -1381,6 +1582,22 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 	} else if _, has := existing["AUTO_ENABLE_SKILLS"]; has {
 		existing["AUTO_ENABLE_SKILLS"] = "0"
 	}
+	if s.PlanModeGate {
+		existing["PLAN_MODE_GATE"] = "1"
+	} else if _, has := existing["PLAN_MODE_GATE"]; has {
+		existing["PLAN_MODE_GATE"] = "0"
+	}
+	if len(s.PlanModeWhitelist) > 0 {
+		existing["PLAN_MODE_WHITELIST"] = strings.Join(NormalizePlanModeWhitelist(s.PlanModeWhitelist), ",")
+	} else {
+		delete(existing, "PLAN_MODE_WHITELIST")
+	}
+	if s.PlanModeTurnIdleSeconds > 0 && s.PlanModeTurnIdleSeconds != DefaultPlanModeTurnIdleSecs {
+		existing["PLAN_MODE_TURN_IDLE_SECONDS"] = strconv.Itoa(clampPlanModeTurnIdleSeconds(s.PlanModeTurnIdleSeconds))
+	} else if _, has := existing["PLAN_MODE_TURN_IDLE_SECONDS"]; has {
+		existing["PLAN_MODE_TURN_IDLE_SECONDS"] = strconv.Itoa(clampPlanModeTurnIdleSeconds(s.PlanModeTurnIdleSeconds))
+	}
+	delete(existing, "PLAN_MODE_IDLE_MINUTES")
 	existing["CONNECTION_MODE"] = s.ConnectionMode
 	if s.LocalHTTPS {
 		existing["LOCAL_HTTPS"] = "1"
