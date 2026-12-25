@@ -2490,7 +2490,7 @@ func TestClaudeEnvFoldsPluginSkillsByDefault(t *testing.T) {
 		t.Fatalf("expected skill_hub search 'Slack digest' to find folded plugin skill 'ketchup', got %+v", searchRes)
 	}
 	manualSearch := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "manual-deploy"}, authCtx)
-	if manualSearch.IsError || strings.Contains(manualSearch.Content[0].Text, `"manual-deploy"`) {
+	if manualSearch.IsError || !strings.Contains(manualSearch.Content[0].Text, `"count":0`) || strings.Contains(manualSearch.Content[0].Text, `"name":"manual-deploy"`) {
 		t.Fatalf("expected skill_hub search to hide disable-model-invocation skill by default, got %+v", manualSearch)
 	}
 	manualLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "manual-deploy"}, authCtx)

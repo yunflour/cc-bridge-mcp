@@ -1080,7 +1080,14 @@ func buildSystemTools(
 					}
 					if query != "" {
 						hay := strings.ToLower(sk.Name + " " + sk.Description + " " + sk.Source)
-						if !strings.Contains(hay, query) {
+						matched := true
+						for _, tok := range strings.Fields(query) {
+							if !strings.Contains(hay, tok) {
+								matched = false
+								break
+							}
+						}
+						if !matched {
 							continue
 						}
 					}
