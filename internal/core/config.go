@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,7 +22,7 @@ import (
 )
 
 // Version is the cc-bridge-mcp release version.
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
@@ -667,16 +668,21 @@ func WriteDotEnv(path string, values map[string]string) error {
 			sb.WriteString(fmt.Sprintf("%s=%s\n", k, v))
 		}
 	}
-	tmp := path + ".tmp"
-	data := []byte(sb.String())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return os.WriteFile(path, data, 0o600)
+	// 临时文件必须和目标同目录；替换失败时不能退回直接截断旧配置。
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".env.*.tmp")
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return os.WriteFile(path, data, 0o600)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.WriteString(sb.String())
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
 	}
-	return nil
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func resolveServerName(rawValue, goos, deviceName string) string {
@@ -1057,7 +1063,12 @@ func NormalizePluginSkillsMode(raw string) string {
 func (rc *RuntimeConfig) State() ConfigState {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
+	return rc.snapshotLocked()
+}
+
+func (rc *RuntimeConfig) snapshotLocked() ConfigState {
 	cp := rc.state
+	cp.LocalTLSHosts = append([]string(nil), rc.state.LocalTLSHosts...)
 	cp.AllowedRoots = append([]string(nil), rc.state.AllowedRoots...)
 	cp.EnabledSkills = append([]string(nil), rc.state.EnabledSkills...)
 	cp.DisabledSkills = append([]string(nil), rc.state.DisabledSkills...)
@@ -1608,15 +1619,41 @@ func (rc *RuntimeConfig) SavePlanModePrompt(custom string) error {
 func (rc *RuntimeConfig) PersistToEnv() error {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	envPath := rc.state.EnvFilePath
+	return rc.persistLocked(rc.state)
+}
+
+// UpdateStateAndPersistToEnv 在同一写锁下保存并发布配置；失败时保留原状态。
+// 回调只修改传入的副本，不能重新调用 RuntimeConfig 的方法。
+func (rc *RuntimeConfig) UpdateStateAndPersistToEnv(fn func(*ConfigState)) error {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	next := rc.snapshotLocked()
+	next.SafeExecutables = maps.Clone(next.SafeExecutables)
+	next.DefaultModelEnv = maps.Clone(next.DefaultModelEnv)
+	fn(&next)
+	if next.EnvFilePath == "" {
+		return errors.New("missing .env configuration path")
+	}
+	if err := rc.persistLocked(next); err != nil {
+		return err
+	}
+	next.ConfigGeneration++
+	rc.state = next
+	SetDebugMode(next.DebugMode)
+	return nil
+}
+
+func (rc *RuntimeConfig) persistLocked(s ConfigState) error {
+	envPath := s.EnvFilePath
 	if envPath == "" {
 		return nil
 	}
 	existing, err := ParseDotEnv(envPath)
-	if err != nil {
+	if os.IsNotExist(err) {
 		existing = make(map[string]string)
+	} else if err != nil {
+		return err
 	}
-	s := rc.state
 	existing["PORT"] = strconv.Itoa(s.Port)
 	existing["AUTO_OPEN_BROWSER"] = boolEnvStr(s.AutoOpenBrowser)
 	existing["HIDE_WINDOW"] = boolEnvStr(s.HideWindow)

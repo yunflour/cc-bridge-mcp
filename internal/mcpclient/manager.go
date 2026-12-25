@@ -38,14 +38,67 @@ type ServerSnapshot struct {
 	EnabledToolCount int             `json:"enabledToolCount"`
 }
 
+type connectionAttempt struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	err    error // immutable after done closes
+}
+
+// Each connection configuration has its own identity, even after delete/re-add.
 type managedServer struct {
 	cfg         ServerConfig
+	attempt     *connectionAttempt
 	client      *Client
 	tools       []UpstreamTool
 	status      string
 	lastError   string
 	stderrTail  string
 	connectedAt time.Time
+}
+
+func newManagedServer(sc ServerConfig) *managedServer {
+	if sc.Enabled {
+		return &managedServer{cfg: sc, status: "connecting"}
+	}
+	return &managedServer{cfg: sc, status: "disabled", lastError: sc.AutoPauseHint}
+}
+
+func (ms *managedServer) finishLocked(err error) {
+	a := ms.attempt
+	ms.attempt = nil
+	a.cancel()
+	a.err = err
+	close(a.done)
+}
+
+// Invalidate waiters under Manager.mu; close detached clients outside it.
+func (ms *managedServer) detachLocked() *Client {
+	if ms.attempt != nil {
+		ms.finishLocked(context.Canceled)
+	}
+	c := ms.client
+	ms.client, ms.tools = nil, nil
+	return c
+}
+
+func slicesEqualEmptyAsNil(a, b []string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func mapsEqualEmptyAsNil(a, b map[string]string) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func connectionChanged(a, b ServerConfig) bool {
+	return a.Transport != b.Transport || a.Command != b.Command || a.Cwd != b.Cwd ||
+		a.URL != b.URL || a.EffectiveRawURL() != b.EffectiveRawURL() || a.TimeoutMs != b.TimeoutMs ||
+		!slicesEqualEmptyAsNil(a.Args, b.Args) || !mapsEqualEmptyAsNil(a.Env, b.Env) || !mapsEqualEmptyAsNil(a.Headers, b.Headers)
 }
 
 // Manager orchestrates all configured upstream MCP servers and aggregates their tools.
@@ -56,10 +109,11 @@ type Manager struct {
 	onToolsChanged func()
 	probeInterval  time.Duration
 	stopCh         chan struct{}
-	stopOnce       sync.Once
 	watchOnce      sync.Once
 
+	syncMu  sync.Mutex // serialize discovery and merge, not network calls
 	mu      sync.RWMutex
+	closed  bool
 	servers map[string]*managedServer
 }
 
@@ -82,18 +136,7 @@ func NewManager(cfg *core.RuntimeConfig, onToolsChanged func()) *Manager {
 				continue
 			}
 			sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
-			status := "disabled"
-			lastErr := ""
-			if sc.Enabled {
-				status = "connecting"
-			} else if sc.AutoPauseHint != "" {
-				lastErr = sc.AutoPauseHint
-			}
-			m.servers[sc.Name] = &managedServer{
-				cfg:       sc,
-				status:    status,
-				lastError: lastErr,
-			}
+			m.servers[sc.Name] = newManagedServer(sc)
 		}
 	}
 	return m
@@ -118,6 +161,10 @@ func (m *Manager) StartAll() {
 	go func() {
 		m.reconcileClaudeServers(false)
 		m.mu.RLock()
+		if m.closed {
+			m.mu.RUnlock()
+			return
+		}
 		type startItem struct {
 			name     string
 			autoSync bool
@@ -150,15 +197,20 @@ func (m *Manager) SetProbeInterval(d time.Duration) {
 
 // Close shuts down all active upstream MCP clients cleanly.
 func (m *Manager) Close() {
-	m.stopOnce.Do(func() {
-		close(m.stopCh)
-	})
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	close(m.stopCh)
 	clients := make([]*Client, 0, len(m.servers))
 	for _, ms := range m.servers {
-		if ms.client != nil {
-			clients = append(clients, ms.client)
-			ms.client = nil
+		if c := ms.detachLocked(); c != nil {
+			clients = append(clients, c)
 		}
 	}
 	m.mu.Unlock()
@@ -185,10 +237,14 @@ func (m *Manager) ReloadFromDisk() error {
 	var toConnect []string
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return context.Canceled
+	}
 	for name, ms := range m.servers {
 		if _, ok := nextByName[name]; !ok {
-			if ms.client != nil {
-				toClose = append(toClose, ms.client)
+			if c := ms.detachLocked(); c != nil {
+				toClose = append(toClose, c)
 			}
 			delete(m.servers, name)
 		}
@@ -197,40 +253,33 @@ func (m *Manager) ReloadFromDisk() error {
 		sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, name)
 		cur, exists := m.servers[name]
 		if !exists {
-			st := "disabled"
-			lastErr := sc.AutoPauseHint
+			m.servers[name] = newManagedServer(sc)
 			if sc.Enabled {
-				st = "connecting"
-				lastErr = ""
 				toConnect = append(toConnect, name)
 			}
-			m.servers[name] = &managedServer{cfg: sc, status: st, lastError: lastErr}
 			continue
 		}
-		connChanged := cur.cfg.Transport != sc.Transport ||
-			cur.cfg.Command != sc.Command ||
-			cur.cfg.Cwd != sc.Cwd ||
-			cur.cfg.URL != sc.URL ||
-			!reflect.DeepEqual(cur.cfg.Args, sc.Args) ||
-			!reflect.DeepEqual(cur.cfg.Env, sc.Env) ||
-			!reflect.DeepEqual(cur.cfg.Headers, sc.Headers)
-		cur.cfg = sc
+		connChanged := connectionChanged(cur.cfg, sc)
 		if !sc.Enabled {
-			if cur.client != nil {
-				toClose = append(toClose, cur.client)
-				cur.client = nil
+			if c := cur.detachLocked(); c != nil {
+				toClose = append(toClose, c)
 			}
+			cur.cfg = sc
 			cur.status = "disabled"
-			cur.tools = nil
 			cur.lastError = sc.AutoPauseHint
-		} else if connChanged || cur.client == nil || cur.client.IsClosed() {
-			if cur.client != nil {
-				toClose = append(toClose, cur.client)
-				cur.client = nil
-				cur.tools = nil
+		} else if connChanged {
+			if c := cur.detachLocked(); c != nil {
+				toClose = append(toClose, c)
 			}
-			cur.status = "connecting"
+			m.servers[name] = newManagedServer(sc)
 			toConnect = append(toConnect, name)
+		} else {
+			cur.cfg = sc
+			if (cur.client == nil || cur.client.IsClosed()) && cur.attempt == nil {
+				cur.status = "connecting"
+				cur.lastError = ""
+				toConnect = append(toConnect, name)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -253,12 +302,18 @@ func (m *Manager) UpsertServer(sc ServerConfig, previousName string) (ServerSnap
 	}
 	sc.Source = "manual"
 	sc.AutoPauseHint = ""
-	var oldClient *Client
+	var toClose []*Client
 	var preservedDisabled []string
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ServerSnapshot{}, context.Canceled
+	}
 	if previousName != "" && previousName != sc.Name {
 		if prev, ok := m.servers[previousName]; ok {
-			oldClient = prev.client
+			if c := prev.detachLocked(); c != nil {
+				toClose = append(toClose, c)
+			}
 			preservedDisabled = prev.cfg.DisabledTools
 			delete(m.servers, previousName)
 		}
@@ -267,34 +322,23 @@ func (m *Manager) UpsertServer(sc ServerConfig, previousName string) (ServerSnap
 		if preservedDisabled == nil {
 			preservedDisabled = cur.cfg.DisabledTools
 		}
-		if cur.client != nil {
-			if oldClient == nil {
-				oldClient = cur.client
-			} else {
-				go cur.client.Close()
-			}
+		if c := cur.detachLocked(); c != nil {
+			toClose = append(toClose, c)
 		}
 	}
 	if sc.DisabledTools == nil && len(preservedDisabled) > 0 {
 		sc.DisabledTools = append([]string(nil), preservedDisabled...)
 	}
-	st := "disabled"
-	if sc.Enabled {
-		st = "connecting"
-	}
 	if sc.Transport == "http" || sc.Transport == "sse" {
 		sc.RawURL = sc.URL
 	}
 	sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
-	m.servers[sc.Name] = &managedServer{
-		cfg:    sc,
-		status: st,
-	}
+	m.servers[sc.Name] = newManagedServer(sc)
 	err := m.persistLocked()
 	m.mu.Unlock()
 
-	if oldClient != nil {
-		oldClient.Close()
+	for _, c := range toClose {
+		c.Close()
 	}
 	if err != nil {
 		return ServerSnapshot{}, err
@@ -315,7 +359,7 @@ func (m *Manager) DeleteServer(name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("MCP server %q not found", name)
 	}
-	c := ms.client
+	c := ms.detachLocked()
 	delete(m.servers, name)
 	err := m.persistLocked()
 	m.mu.Unlock()
@@ -333,6 +377,10 @@ func (m *Manager) SetServerEnabled(name string, enabled *bool, disabledTools *[]
 	shouldConnect := false
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ServerSnapshot{}, context.Canceled
+	}
 	ms, ok := m.servers[name]
 	if !ok {
 		m.mu.Unlock()
@@ -352,9 +400,7 @@ func (m *Manager) SetServerEnabled(name string, enabled *bool, disabledTools *[]
 			ms.lastError = ""
 			shouldConnect = true
 		} else {
-			toClose = ms.client
-			ms.client = nil
-			ms.tools = nil
+			toClose = ms.detachLocked()
 			ms.status = "disabled"
 			ms.lastError = ""
 		}
@@ -391,6 +437,10 @@ func (m *Manager) BatchSetEnabled(names []string, enabled bool) ([]ServerSnapsho
 	var toConnect []string
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, context.Canceled
+	}
 	for name, ms := range m.servers {
 		if _, ok := targetSet[name]; !ok {
 			continue
@@ -399,16 +449,18 @@ func (m *Manager) BatchSetEnabled(names []string, enabled bool) ([]ServerSnapsho
 			continue
 		}
 		ms.cfg.Enabled = enabled
+		ms.cfg.AutoPauseHint = ""
+		if ms.cfg.Source == "claude-sync" {
+			ms.cfg.Source = "manual"
+		}
 		if enabled {
 			ms.status = "connecting"
 			ms.lastError = ""
 			toConnect = append(toConnect, name)
 		} else {
-			if ms.client != nil {
-				toClose = append(toClose, ms.client)
-				ms.client = nil
+			if c := ms.detachLocked(); c != nil {
+				toClose = append(toClose, c)
 			}
-			ms.tools = nil
 			ms.status = "disabled"
 			ms.lastError = ""
 		}
@@ -441,6 +493,10 @@ func (m *Manager) ImportServers(list []ServerConfig, overwrite bool) ([]string, 
 	var toConnect []string
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, context.Canceled
+	}
 	for _, sc := range list {
 		if err := sc.Normalize(); err != nil {
 			continue
@@ -449,17 +505,15 @@ func (m *Manager) ImportServers(list []ServerConfig, overwrite bool) ([]string, 
 			if !overwrite {
 				continue
 			}
-			if cur.client != nil {
-				toClose = append(toClose, cur.client)
+			if c := cur.detachLocked(); c != nil {
+				toClose = append(toClose, c)
 			}
 		}
-		st := "disabled"
 		if sc.Enabled {
-			st = "connecting"
 			toConnect = append(toConnect, sc.Name)
 		}
 		sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
-		m.servers[sc.Name] = &managedServer{cfg: sc, status: st}
+		m.servers[sc.Name] = newManagedServer(sc)
 		imported = append(imported, sc.Name)
 	}
 	err := m.persistLocked()
@@ -494,13 +548,39 @@ func (m *Manager) ReconnectServer(name string) error {
 			wg.Add(1)
 			go func(target string) {
 				defer wg.Done()
-				_ = m.connectOne(target)
+				_ = m.reconnectOne(target)
 			}(n)
 		}
 		wg.Wait()
 		return nil
 	}
-	return m.connectOne(name)
+	return m.reconnectOne(name)
+}
+
+func (m *Manager) reconnectOne(name string) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return context.Canceled
+	}
+	ms, ok := m.servers[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("MCP server %q not found", name)
+	}
+	if !ms.cfg.Enabled {
+		m.mu.Unlock()
+		return nil
+	}
+	oldClient := ms.detachLocked()
+	ms.status = "connecting"
+	ms.lastError = ""
+	m.mu.Unlock()
+
+	if oldClient != nil {
+		oldClient.Close()
+	}
+	return m.connectOneWithMode(name, false)
 }
 
 func isAuthRequiredError(err error) bool {
@@ -521,6 +601,10 @@ func (m *Manager) connectOne(name string) error {
 
 func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return context.Canceled
+	}
 	ms, ok := m.servers[name]
 	if !ok {
 		m.mu.Unlock()
@@ -530,74 +614,92 @@ func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 		m.mu.Unlock()
 		return nil
 	}
-	cfg := ms.cfg
-	oldClient := ms.client
-	ms.client = nil
+	if ms.client != nil && !ms.client.IsClosed() {
+		m.mu.Unlock()
+		return nil
+	}
+	if ms.attempt != nil {
+		att := ms.attempt
+		m.mu.Unlock()
+		<-att.done
+		return att.err
+	}
+	attemptCtx, cancel := context.WithCancel(context.Background())
+	att := &connectionAttempt{
+		done:   make(chan struct{}),
+		cancel: cancel,
+	}
+	ms.attempt = att
 	ms.status = "connecting"
 	ms.lastError = ""
+	cfg := ms.cfg
+	autoSync := fromAutoSync || cfg.Source == "claude-sync"
 	m.mu.Unlock()
-
-	if oldClient != nil {
-		oldClient.Close()
-	}
 
 	var roots []string
 	if m.config != nil {
 		roots = m.config.State().AllowedRoots
 	}
 	onUpstreamChange := func() {
-		m.refreshTools(name)
+		m.refreshToolsFor(name, ms)
 	}
-	client, tools, err := ConnectWithOAuth(context.Background(), cfg, roots, m.oauth, onUpstreamChange)
+	client, tools, err := ConnectWithOAuth(attemptCtx, cfg, roots, m.oauth, onUpstreamChange)
 
 	m.mu.Lock()
 	cur, exists := m.servers[name]
-	if !exists || !cur.cfg.Enabled {
+	if m.closed || !exists || cur != ms || ms.attempt != att || !ms.cfg.Enabled {
+		if ms.attempt == att {
+			ms.finishLocked(context.Canceled)
+		}
 		m.mu.Unlock()
 		if client != nil {
 			client.Close()
 		}
-		return nil
+		return att.err
 	}
 	if err != nil {
 		isOffline := (cfg.Transport == "http" || cfg.Transport == "sse") && isConnRefused(err)
 		if isOffline {
-			cur.status = "offline"
-			cur.lastError = err.Error()
-		} else if fromAutoSync && cur.cfg.Source == "claude-sync" && (cfg.Transport == "http" || cfg.Transport == "sse") && isAuthRequiredError(err) && !hasCustomManualCredentials(cur.cfg) {
-			cur.cfg.Enabled = false
-			cur.cfg.AutoPauseHint = fmt.Sprintf("需登录认证，已自动跳过（可点击右侧「OAuth 授权」一键登录，或点击「编辑」配置请求头后开启）— %s", err.Error())
-			cur.status = "disabled"
-			cur.lastError = cur.cfg.AutoPauseHint
+			ms.status = "offline"
+			ms.lastError = err.Error()
+		} else if autoSync && ms.cfg.Source == "claude-sync" && (cfg.Transport == "http" || cfg.Transport == "sse") && isAuthRequiredError(err) && !hasCustomManualCredentials(ms.cfg) {
+			ms.cfg.Enabled = false
+			ms.cfg.AutoPauseHint = fmt.Sprintf("需登录认证，已自动跳过（可点击右侧「OAuth 授权」一键登录，或点击「编辑」配置请求头后开启）— %s", err.Error())
+			ms.status = "disabled"
+			ms.lastError = ms.cfg.AutoPauseHint
 			_ = m.persistLocked()
 		} else {
-			cur.status = "error"
-			cur.lastError = err.Error()
+			ms.status = "error"
+			ms.lastError = err.Error()
 		}
-		cur.tools = nil
+		ms.tools = nil
 		if client != nil {
-			cur.stderrTail = client.StderrTail()
+			ms.stderrTail = client.StderrTail()
+		}
+		ms.finishLocked(err)
+		m.mu.Unlock()
+		if client != nil {
 			client.Close()
 		}
-		m.mu.Unlock()
 		if isOffline {
 			m.ensureWatcher()
 		}
 		m.notifyChanged()
 		return err
 	}
-	cur.client = client
-	cur.tools = tools
-	cur.status = "connected"
-	cur.lastError = ""
-	cur.stderrTail = client.StderrTail()
-	cur.connectedAt = time.Now()
+	ms.client = client
+	ms.tools = tools
+	ms.status = "connected"
+	ms.lastError = ""
+	ms.stderrTail = client.StderrTail()
+	ms.connectedAt = time.Now()
+	ms.finishLocked(nil)
 	m.mu.Unlock()
 
 	client.SetOnClose(func() {
 		m.mu.Lock()
 		c2, exists := m.servers[name]
-		if !exists || c2.client != client || !c2.cfg.Enabled {
+		if !exists || c2 != ms || c2.client != client || !c2.cfg.Enabled {
 			m.mu.Unlock()
 			return
 		}
@@ -612,6 +714,28 @@ func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 
 	m.notifyChanged()
 	return nil
+}
+
+// PendingServerNames returns sorted names of enabled upstream MCP servers currently connecting.
+func (m *Manager) PendingServerNames() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed {
+		return nil
+	}
+	var pending []string
+	for _, ms := range m.servers {
+		if ms.cfg.Enabled && (ms.status == "connecting" || ms.attempt != nil) {
+			pending = append(pending, ms.cfg.Name)
+		}
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		return strings.ToLower(pending[i]) < strings.ToLower(pending[j])
+	})
+	return pending
 }
 
 // StartOAuthFlow initiates a browser OAuth 2.1 + PKCE authorization flow for a named HTTP/SSE upstream MCP server.
@@ -681,7 +805,7 @@ func (m *Manager) CompleteOAuthCallback(ctx context.Context, query url.Values) (
 	m.mu.Unlock()
 
 	if resolvedName != "" {
-		_ = m.connectOne(resolvedName)
+		_ = m.reconnectOne(resolvedName)
 		return resolvedName, m.SnapshotOne(resolvedName), nil
 	}
 	return serverName, ServerSnapshot{}, nil
@@ -712,7 +836,7 @@ func (m *Manager) DisconnectOAuth(ctx context.Context, name string) (ServerSnaps
 		return ServerSnapshot{}, err
 	}
 	if sc.Enabled {
-		_ = m.connectOne(resolvedName)
+		_ = m.reconnectOne(resolvedName)
 	} else {
 		m.notifyChanged()
 	}
@@ -741,10 +865,10 @@ func (m *Manager) ensureUniquePrefixLocked(prefix, selfName string) string {
 	return prefix
 }
 
-func (m *Manager) refreshTools(name string) {
+func (m *Manager) refreshToolsFor(name string, target *managedServer) {
 	m.mu.RLock()
 	ms, ok := m.servers[name]
-	if !ok || ms.client == nil || ms.client.IsClosed() {
+	if !ok || ms != target || ms.client == nil || ms.client.IsClosed() {
 		m.mu.RUnlock()
 		return
 	}
@@ -752,6 +876,9 @@ func (m *Manager) refreshTools(name string) {
 	timeout := time.Duration(ms.cfg.TimeoutMs) * time.Millisecond
 	m.mu.RUnlock()
 
+	if timeout <= 0 {
+		timeout = DefaultTimeoutMs * time.Millisecond
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	tools, err := client.ListTools(ctx)
@@ -759,7 +886,7 @@ func (m *Manager) refreshTools(name string) {
 		return
 	}
 	m.mu.Lock()
-	if cur, ok := m.servers[name]; ok && cur.client == client {
+	if cur, ok := m.servers[name]; ok && cur == target && cur.client == client {
 		cur.tools = tools
 	}
 	m.mu.Unlock()
@@ -820,27 +947,70 @@ func (m *Manager) Descriptors() []map[string]any {
 // CallTool resolves a prefixed upstream tool name (<prefix>__<tool>) and executes it.
 // Returns (result, true) if the tool belongs to an upstream server, or (_, false) otherwise.
 func (m *Manager) CallTool(prefixedName string, args map[string]any) (core.ToolResult, bool) {
-	if m == nil {
+	if m == nil || !strings.Contains(prefixedName, "__") {
 		return core.ToolResult{}, false
 	}
-	sep := strings.Index(prefixedName, "__")
-	if sep <= 0 || sep+2 >= len(prefixedName) {
-		return core.ToolResult{}, false
-	}
-	prefix := prefixedName[:sep]
-	toolName := prefixedName[sep+2:]
 
 	m.mu.RLock()
-	var targetName string
-	var ms *managedServer
-	for name, s := range m.servers {
-		if s.cfg.Prefix == prefix {
-			targetName = name
-			ms = s
+	var targetName, toolName string
+	// Pass 1: exact published "<prefix>__<tool>" match across connected servers (handles prefixes containing "__").
+	names := make([]string, 0, len(m.servers))
+	for name := range m.servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		s := m.servers[name]
+		if !s.cfg.Enabled || s.status != "connected" || len(s.tools) == 0 {
+			continue
+		}
+		p := s.cfg.Prefix + "__"
+		if !strings.HasPrefix(prefixedName, p) {
+			continue
+		}
+		candTool := prefixedName[len(p):]
+		for _, t := range s.tools {
+			if t.Name == candTool {
+				targetName = name
+				toolName = candTool
+				break
+			}
+		}
+		if targetName != "" {
 			break
 		}
 	}
-	if ms == nil {
+	// Pass 2: longest matching "<prefix>__" across all configured servers (handles connecting/offline/auto-reconnect).
+	if targetName == "" {
+		bestLen := -1
+		for _, name := range names {
+			s := m.servers[name]
+			if s.cfg.Prefix == "" {
+				continue
+			}
+			p := s.cfg.Prefix + "__"
+			if len(prefixedName) > len(p) && strings.HasPrefix(prefixedName, p) && len(s.cfg.Prefix) > bestLen {
+				bestLen = len(s.cfg.Prefix)
+				targetName = name
+				toolName = prefixedName[len(p):]
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	if targetName == "" || toolName == "" {
+		return core.ToolResult{}, false
+	}
+	return m.callServerTool(targetName, toolName, args)
+}
+
+func (m *Manager) callServerTool(targetName, toolName string, args map[string]any) (core.ToolResult, bool) {
+	if m == nil || targetName == "" || toolName == "" {
+		return core.ToolResult{}, false
+	}
+	m.mu.RLock()
+	ms, ok := m.servers[targetName]
+	if !ok {
 		m.mu.RUnlock()
 		return core.ToolResult{}, false
 	}
@@ -852,25 +1022,42 @@ func (m *Manager) CallTool(prefixedName string, args map[string]any) (core.ToolR
 		m.mu.RUnlock()
 		return core.ErrorResult(fmt.Errorf("tool %q on MCP server %q is disabled", toolName, targetName)), true
 	}
+	owner := ms
 	client := ms.client
 	timeout := time.Duration(ms.cfg.TimeoutMs) * time.Millisecond
 	m.mu.RUnlock()
 
-	// Auto-reconnect once if stdio process exited or not yet connected.
+	// Auto-reconnect once (coalesced) if stdio process exited or connection is still in flight.
 	if client == nil || client.IsClosed() {
 		if err := m.connectOne(targetName); err != nil {
 			return core.ErrorResult(fmt.Errorf("reconnect MCP server %q failed: %w", targetName, err)), true
 		}
 		m.mu.RLock()
-		if cur, ok := m.servers[targetName]; ok {
-			client = cur.client
+		cur, exists := m.servers[targetName]
+		if !exists {
+			m.mu.RUnlock()
+			return core.ErrorResult(fmt.Errorf("MCP server %q unavailable", targetName)), true
 		}
+		if !cur.cfg.Enabled {
+			m.mu.RUnlock()
+			return core.ErrorResult(fmt.Errorf("upstream MCP server %q is disabled", targetName)), true
+		}
+		if _, isOff := disabledSet(cur.cfg.DisabledTools)[toolName]; isOff {
+			m.mu.RUnlock()
+			return core.ErrorResult(fmt.Errorf("tool %q on MCP server %q is disabled", toolName, targetName)), true
+		}
+		owner = cur
+		client = cur.client
+		timeout = time.Duration(cur.cfg.TimeoutMs) * time.Millisecond
 		m.mu.RUnlock()
 		if client == nil {
 			return core.ErrorResult(fmt.Errorf("MCP server %q unavailable", targetName)), true
 		}
 	}
 
+	if timeout <= 0 {
+		timeout = DefaultTimeoutMs * time.Millisecond
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	res, err := client.CallTool(ctx, toolName, args)
@@ -878,7 +1065,7 @@ func (m *Manager) CallTool(prefixedName string, args map[string]any) (core.ToolR
 		// Record last error for observability in /admin.
 		markedOffline := false
 		m.mu.Lock()
-		if cur, ok := m.servers[targetName]; ok && cur.client == client {
+		if cur, ok := m.servers[targetName]; ok && cur == owner && cur.client == client {
 			if (cur.cfg.Transport == "http" || cur.cfg.Transport == "sse") && isConnRefused(err) {
 				cur.status = "offline"
 				cur.client = nil
@@ -1015,8 +1202,8 @@ func (m *Manager) CatalogMode(mode string) []ServerCatalogEntry {
 	return out
 }
 
-// DescribeTool acts like Claude Code's ToolSearch: looks up an upstream MCP tool by exact prefixed/raw name
-// (returning full description + inputSchema) or by keyword substring (returning up to 8 matching tool schemas).
+// DescribeTool acts like Claude Code's ToolSearch: looks up an upstream MCP tool by exact prefixed name first,
+// then exact raw name, or by keyword substring (returning up to 8 matching tool schemas).
 func (m *Manager) DescribeTool(query string) (map[string]any, bool) {
 	if m == nil {
 		return nil, false
@@ -1028,13 +1215,20 @@ func (m *Manager) DescribeTool(query string) (map[string]any, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
+	names := make([]string, 0, len(m.servers))
+	for name, ms := range m.servers {
+		if ms.cfg.Enabled && ms.status == "connected" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	var rawMatches []map[string]any
 	var fuzzyMatches []map[string]any
 	qLower := strings.ToLower(q)
 
-	for _, ms := range m.servers {
-		if !ms.cfg.Enabled || ms.status != "connected" {
-			continue
-		}
+	for _, name := range names {
+		ms := m.servers[name]
 		disabled := disabledSet(ms.cfg.DisabledTools)
 		for _, t := range ms.tools {
 			if _, off := disabled[t.Name]; off {
@@ -1049,13 +1243,28 @@ func (m *Manager) DescribeTool(query string) (map[string]any, bool) {
 				"description":  t.Description,
 				"inputSchema":  t.InputSchema,
 			}
-			if q == prefixed || strings.EqualFold(q, prefixed) || strings.EqualFold(q, t.Name) {
+			// Pass 1: exact published prefixedName always wins deterministically over any raw tool name collision.
+			if q == prefixed || strings.EqualFold(q, prefixed) {
 				return item, true
+			}
+			if strings.EqualFold(q, t.Name) {
+				rawMatches = append(rawMatches, item)
+				continue
 			}
 			if len(fuzzyMatches) < 8 && (strings.Contains(strings.ToLower(prefixed), qLower) || strings.Contains(strings.ToLower(t.Description), qLower)) {
 				fuzzyMatches = append(fuzzyMatches, item)
 			}
 		}
+	}
+	if len(rawMatches) == 1 {
+		return rawMatches[0], true
+	}
+	if len(rawMatches) > 1 {
+		return map[string]any{
+			"query":   q,
+			"count":   len(rawMatches),
+			"matches": rawMatches,
+		}, true
 	}
 	if len(fuzzyMatches) == 1 {
 		return fuzzyMatches[0], true

@@ -60,6 +60,7 @@ type ClaudeSkillEntry struct {
 	OverrideMode           string   `json:"overrideMode,omitempty"`
 	HasScripts             bool     `json:"hasScripts,omitempty"`
 	Scripts                []string `json:"scripts,omitempty"`
+	Pinned                 bool     `json:"-"`
 	SkillFile              string   `json:"-"`
 	SkillDir               string   `json:"-"`
 }
@@ -401,7 +402,10 @@ type SkillFrontmatterMeta struct {
 }
 
 func parseYAMLBool(raw string, defaultVal bool) bool {
-	switch strings.ToLower(strings.TrimSpace(unquoteYAMLScalar(raw))) {
+	if i := strings.IndexByte(raw, '#'); i > 0 && (raw[i-1] == ' ' || raw[i-1] == '\t') {
+		raw = raw[:i]
+	}
+	switch strings.ToLower(unquoteYAMLScalar(raw)) {
 	case "true", "yes", "on", "1":
 		return true
 	case "false", "no", "off", "0":
@@ -1098,7 +1102,7 @@ func ScanClaudePlugins(roots []string) []ClaudePluginSummary {
 	var plugins []ClaudePluginSummary
 
 	addPlugin := func(p ClaudePluginSummary) {
-		dirKey := normComparePath(p.Dir)
+		dirKey := normComparePath(p.Dir) + "\x00" + strings.ToLower(p.Name)
 		if seenDirs[dirKey] {
 			return
 		}
@@ -1309,13 +1313,18 @@ func ScanInactiveClaudePluginMCPFiles(roots []string) []string {
 // ParseAgentFrontmatter extracts name, description, model, and tools allowlist from an agents/*.md file.
 func ParseAgentFrontmatter(raw string) (name, desc, model string, tools []string) {
 	name, desc = ParseRichSkillFrontmatter(raw)
+	model, tools = parseAgentOptions(raw)
+	return name, desc, model, tools
+}
+
+func parseAgentOptions(raw string) (model string, tools []string) {
 	text := strings.ReplaceAll(raw, "\r\n", "\n")
 	if !strings.HasPrefix(text, "---\n") {
-		return name, desc, "", nil
+		return "", nil
 	}
 	endIdx := strings.Index(text[4:], "\n---")
 	if endIdx < 0 {
-		return name, desc, "", nil
+		return "", nil
 	}
 	fmBlock := text[4 : 4+endIdx]
 	inToolsList := false
@@ -1364,7 +1373,7 @@ func ParseAgentFrontmatter(raw string) (name, desc, model string, tools []string
 			}
 		}
 	}
-	return name, desc, model, tools
+	return model, tools
 }
 
 func readSkillScripts(skillDir string) []string {
@@ -1392,57 +1401,65 @@ func relativeCommandName(rootDir, mdFile string) string {
 // ScanClaudeSkills scans workspace skills/commands, global ~/.claude skills/commands, active plugin-bundled skills/commands,
 // and external catalog skills using the single-pass discovery engine with Claude Code frontmatter & skillOverrides parity.
 func ScanClaudeSkills(s ConfigState) []ClaudeSkillEntry {
-	return scanClaudeSkillsWithPlugins(s, ScanClaudePlugins(s.AllowedRoots))
+	_, discovered := DiscoverSkills(s)
+	return claudeSkills(discovered)
 }
 
-// ScanClaudeSkillsAndAgents scans both skills/commands and subagents in a single ScanClaudePlugins pass.
+// ScanClaudeSkillsAndAgents scans both skills/commands and subagents in one pass.
 func ScanClaudeSkillsAndAgents(s ConfigState) ([]ClaudeSkillEntry, []ClaudeAgentEntry) {
-	plugins := ScanClaudePlugins(s.AllowedRoots)
-	return scanClaudeSkillsWithPlugins(s, plugins), scanClaudeAgentsWithPlugins(s, plugins)
+	_, discovered := DiscoverSkills(s)
+	return claudeSkills(discovered), claudeAgents(discovered)
 }
 
-func scanClaudeSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) []ClaudeSkillEntry {
-	_, discovered, _ := discoverSkillsWithPlugins(s, plugins)
+func (ds DiscoveredSkill) skillEntry() ClaudeSkillEntry {
+	desc := ds.Description
+	if ds.Kind == "command" && desc == "" {
+		desc = "Claude command (" + ds.Name + ")"
+	}
+	var scripts []string
+	if ds.Kind != "command" {
+		scripts = readSkillScripts(ds.Dir)
+	}
+	return ClaudeSkillEntry{
+		Name:                   ds.Name,
+		Description:            desc,
+		Kind:                   ds.Kind,
+		Scope:                  ds.ClaudeScope,
+		Source:                 ds.ClaudeSource,
+		Plugin:                 ds.Plugin,
+		DisableModelInvocation: ds.DisableModelInvocation,
+		OverrideMode:           ds.OverrideMode,
+		HasScripts:             len(scripts) > 0,
+		Scripts:                scripts,
+		Pinned:                 ds.Pinned,
+		SkillFile:              ds.Path,
+		SkillDir:               ds.Dir,
+	}
+}
+
+func claudeSkills(discovered []DiscoveredSkill) []ClaudeSkillEntry {
 	out := make([]ClaudeSkillEntry, 0, len(discovered))
 	for _, ds := range discovered {
-		if ds.Disabled || ds.OverrideMode == "off" {
-			continue
+		if !ds.Disabled && ds.Kind != "agent" {
+			out = append(out, ds.skillEntry())
 		}
-		lowerName := strings.ToLower(ds.Name)
-		if ds.Kind == "agent" || ds.Source == "claude-agents" || ds.Source == "workspace-claude-agents" ||
-			strings.HasPrefix(lowerName, "agent:") || strings.Contains(lowerName, ":agent:") {
-			continue
+	}
+	sort.Slice(out, func(i, j int) bool {
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
 		}
-		desc := ds.Description
-		if ds.Kind == "command" && desc == "" {
-			desc = "Claude command (" + ds.Name + ")"
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func claudeAgents(discovered []DiscoveredSkill) []ClaudeAgentEntry {
+	out := make([]ClaudeAgentEntry, 0)
+	for _, ds := range discovered {
+		if !ds.Disabled && ds.Kind == "agent" && ds.agent != nil {
+			out = append(out, *ds.agent)
 		}
-		var scripts []string
-		if ds.Kind != "command" {
-			scripts = readSkillScripts(ds.Dir)
-		}
-		scope := ds.ClaudeScope
-		if scope == "" {
-			scope = "catalog"
-		}
-		src := ds.ClaudeSource
-		if src == "" {
-			src = ds.Source
-		}
-		out = append(out, ClaudeSkillEntry{
-			Name:                   ds.Name,
-			Description:            desc,
-			Kind:                   ds.Kind,
-			Scope:                  scope,
-			Source:                 src,
-			Plugin:                 ds.Plugin,
-			DisableModelInvocation: ds.DisableModelInvocation,
-			OverrideMode:           ds.OverrideMode,
-			HasScripts:             len(scripts) > 0,
-			Scripts:                scripts,
-			SkillFile:              ds.Path,
-			SkillDir:               ds.Dir,
-		})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
@@ -1457,171 +1474,134 @@ func scanClaudeSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) [
 // ScanClaudeAgents scans workspace .claude/agents/*.md, active plugin agents/*.md, and global ~/.claude/agents/*.md,
 // returning lightweight Subagent entries (name + description + tools allowlist, excluding prompt body).
 func ScanClaudeAgents(s ConfigState) []ClaudeAgentEntry {
-	return scanClaudeAgentsWithPlugins(s, ScanClaudePlugins(s.AllowedRoots))
+	_, discovered := DiscoverSkills(s)
+	return claudeAgents(discovered)
 }
 
-func scanClaudeAgentsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) []ClaudeAgentEntry {
-	type agentTarget struct {
-		dir    string
-		files  []string
-		scope  string
-		source string
-		prefix string
-	}
-	var targets []agentTarget
-	for _, r := range s.AllowedRoots {
-		clean := filepath.Clean(strings.TrimSpace(r))
-		if clean == "" || filepath.Dir(clean) == clean {
-			continue
-		}
-		targets = append(targets, agentTarget{
-			dir:    filepath.Join(clean, ".claude", "agents"),
-			scope:  "workspace",
-			source: ".claude/agents",
-		})
-	}
-	for _, p := range plugins {
-		if len(p.AgentFiles) == 0 {
-			continue
-		}
-		targets = append(targets, agentTarget{
-			files:  p.AgentFiles,
-			scope:  "plugin:" + p.Scope,
-			source: "plugin/" + p.Name + "/agents",
-			prefix: p.Name + ":",
-		})
-	}
-	if cHome := ResolveClaudeHome(); cHome != "" {
-		targets = append(targets, agentTarget{
-			dir:    filepath.Join(cHome, "agents"),
-			scope:  "global",
-			source: "~/.claude/agents",
-		})
-	}
-
-	byName := make(map[string]ClaudeAgentEntry)
-	var order []string
-	addAgentFile := func(t agentTarget, mdFile string) {
-		raw, err := os.ReadFile(mdFile)
-		if err != nil {
-			return
-		}
-		baseName := strings.TrimSuffix(filepath.Base(mdFile), filepath.Ext(mdFile))
-		aName, aDesc, aModel, aTools := ParseAgentFrontmatter(string(raw))
-		if aName == "" {
-			aName = baseName
-		}
-		if t.prefix != "" && !strings.Contains(aName, ":") {
-			aName = t.prefix + aName
-		}
-		key := strings.ToLower(aName)
-		if _, dup := byName[key]; dup {
-			return
-		}
-		byName[key] = ClaudeAgentEntry{
-			Name:        aName,
-			Description: aDesc,
-			Tools:       aTools,
-			Model:       aModel,
-			Scope:       t.scope,
-			Source:      t.source,
-			AgentFile:   mdFile,
-		}
-		order = append(order, key)
-	}
-
-	for _, t := range targets {
-		if len(t.files) > 0 {
-			for _, f := range t.files {
-				addAgentFile(t, f)
-			}
-			continue
-		}
-		entries, err := os.ReadDir(t.dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
-				continue
-			}
-			addAgentFile(t, filepath.Join(t.dir, e.Name()))
-		}
-	}
-	sort.Strings(order)
-	out := make([]ClaudeAgentEntry, 0, len(order))
-	for _, k := range order {
-		out = append(out, byName[k])
-	}
-	return out
-}
-
-// FindClaudeSkill looks up a skill or command by exact name, plugin:skill / plugin:command name, folder name, or short command name.
-func FindClaudeSkill(s ConfigState, name string) (*ClaudeSkillEntry, bool) {
+func resolveClaudeSkill(discovered []DiscoveredSkill, name string) (*ClaudeSkillEntry, bool) {
 	target := strings.TrimPrefix(strings.TrimSpace(name), "/")
 	if target == "" {
 		return nil, false
 	}
-	all := ScanClaudeSkills(s)
-	// Pass 1: exact skill/command name match (user's "my-global-skill" always wins over disambiguated "alpha:my-global-skill")
-	for _, sk := range all {
-		if strings.EqualFold(sk.Name, target) {
-			cp := sk
-			return &cp, true
+	items := make([]DiscoveredSkill, 0, len(discovered))
+	for _, ds := range discovered {
+		if ds.Kind != "agent" {
+			items = append(items, ds)
 		}
 	}
-	// Pass 2: explicit <plugin>:<skill> lookup even when the plugin skill is stored under its bare name
+	// Pass 1: exact Name or ConfigKey match (including disabled entries so a disabled exact match blocks fallback).
+	for _, ds := range items {
+		if strings.EqualFold(ds.Name, target) || strings.EqualFold(ds.ConfigKey, target) {
+			if ds.Disabled {
+				return nil, true
+			}
+			sk := ds.skillEntry()
+			return &sk, false
+		}
+	}
+	// Pass 2: explicit <plugin>:<skill> lookup even when the plugin skill is stored under its bare name.
 	if plugPart, skillPart, hasColon := strings.Cut(target, ":"); hasColon && plugPart != "" && skillPart != "" {
-		for _, sk := range all {
-			if strings.EqualFold(sk.Plugin, plugPart) &&
-				(strings.EqualFold(sk.Name, skillPart) ||
-					strings.EqualFold(sk.Name, target) ||
-					(sk.Kind != "command" && strings.EqualFold(filepath.Base(sk.SkillDir), skillPart))) {
-				cp := sk
-				return &cp, true
+		for _, ds := range items {
+			if strings.EqualFold(ds.Plugin, plugPart) &&
+				(strings.EqualFold(ds.Name, skillPart) ||
+					strings.EqualFold(ds.Name, target) ||
+					strings.EqualFold(ds.ConfigKey, target) ||
+					(ds.Kind != "command" && strings.EqualFold(filepath.Base(ds.Dir), skillPart))) {
+				if ds.Disabled {
+					return nil, true
+				}
+				sk := ds.skillEntry()
+				return &sk, false
 			}
 		}
 	}
-	// Pass 3: directory basename match for non-disambiguated skills (never shadow exact user skills with prefixed collisions)
-	for _, sk := range all {
-		if sk.Kind != "command" && !strings.Contains(sk.Name, ":") && strings.EqualFold(filepath.Base(sk.SkillDir), target) {
-			cp := sk
-			return &cp, true
+	// Pass 3: directory basename match for non-disambiguated skills (never shadow exact user skills with prefixed collisions).
+	for _, ds := range items {
+		if ds.Kind != "command" && !strings.Contains(ds.Name, ":") && strings.EqualFold(filepath.Base(ds.Dir), target) {
+			if ds.Disabled {
+				return nil, true
+			}
+			sk := ds.skillEntry()
+			return &sk, false
 		}
 	}
-	// Pass 4: match plugin:shortName when caller passes bare command/skill name (e.g. "plan" -> "omp:plan")
+	// Pass 4: unambiguous plugin:shortName suffix match when caller passes bare command/skill name (e.g. "plan" -> "omp:plan").
 	suffix := ":" + strings.ToLower(target)
-	for _, sk := range all {
-		if strings.HasSuffix(strings.ToLower(sk.Name), suffix) {
-			cp := sk
-			return &cp, true
+	var matches []DiscoveredSkill
+	for _, ds := range items {
+		if strings.HasSuffix(strings.ToLower(ds.Name), suffix) || strings.HasSuffix(strings.ToLower(ds.ConfigKey), suffix) {
+			matches = append(matches, ds)
 		}
+	}
+	if len(matches) == 1 {
+		if matches[0].Disabled {
+			return nil, true
+		}
+		sk := matches[0].skillEntry()
+		return &sk, false
+	}
+	if len(matches) > 1 {
+		return nil, true
 	}
 	return nil, false
 }
 
-// FindClaudeAgent looks up a subagent definition by exact name (e.g. "omp:conductor") or short name ("conductor").
+// FindClaudeSkill looks up a skill or command by exact name, plugin:skill / plugin:command name, folder name, or unique short name.
+func FindClaudeSkill(s ConfigState, name string) (*ClaudeSkillEntry, bool) {
+	_, discovered := DiscoverSkills(s)
+	sk, _ := resolveClaudeSkill(discovered, name)
+	return sk, sk != nil
+}
+
+// SkillNameReserved reports whether name matches a disabled or ambiguous skill/command
+// and therefore must not fall back to another skill source or subagent.
+func SkillNameReserved(s ConfigState, name string) bool {
+	_, discovered := DiscoverSkills(s)
+	_, reserved := resolveClaudeSkill(discovered, name)
+	return reserved
+}
+
+// FindClaudeAgent looks up a subagent definition by exact name (e.g. "omp:conductor"), configKey, or unique short name ("conductor").
 func FindClaudeAgent(s ConfigState, name string) (*ClaudeAgentEntry, bool) {
-	target := strings.TrimPrefix(strings.TrimSpace(name), "agent:")
+	raw := strings.TrimPrefix(strings.TrimSpace(name), "/")
+	target := strings.TrimPrefix(raw, "agent:")
 	if idx := strings.Index(strings.ToLower(target), ":agent:"); idx >= 0 {
 		target = target[:idx] + ":" + target[idx+len(":agent:"):]
 	}
 	if target == "" {
 		return nil, false
 	}
-	all := ScanClaudeAgents(s)
-	for _, ag := range all {
-		if strings.EqualFold(ag.Name, target) || strings.EqualFold(strings.TrimSuffix(filepath.Base(ag.AgentFile), ".md"), target) {
-			cp := ag
+	_, discovered := DiscoverSkills(s)
+	agents := make([]DiscoveredSkill, 0)
+	for _, ds := range discovered {
+		if ds.Kind == "agent" && ds.agent != nil {
+			agents = append(agents, ds)
+		}
+	}
+	// Pass 1: exact match (including disabled entries so a disabled user agent never falls back to a plugin agent).
+	for _, ds := range agents {
+		if strings.EqualFold(ds.agent.Name, target) ||
+			strings.EqualFold(ds.ConfigKey, raw) ||
+			strings.EqualFold(ds.Name, raw) ||
+			(!strings.Contains(ds.agent.Name, ":") && strings.EqualFold(strings.TrimSuffix(filepath.Base(ds.Path), ".md"), target)) {
+			if ds.Disabled {
+				return nil, false
+			}
+			cp := *ds.agent
 			return &cp, true
 		}
 	}
+	// Pass 2: unambiguous plugin:shortName suffix match.
 	suffix := ":" + strings.ToLower(target)
-	for _, ag := range all {
-		if strings.HasSuffix(strings.ToLower(ag.Name), suffix) {
-			cp := ag
-			return &cp, true
+	var matches []DiscoveredSkill
+	for _, ds := range agents {
+		if strings.HasSuffix(strings.ToLower(ds.agent.Name), suffix) {
+			matches = append(matches, ds)
 		}
+	}
+	if len(matches) == 1 && !matches[0].Disabled {
+		cp := *matches[0].agent
+		return &cp, true
 	}
 	return nil, false
 }
@@ -1919,12 +1899,13 @@ func AttachClaudeDirectivesSyncToResult(res ToolResult, syncMode, hash, primaryR
 // recursive .claude/rules/**/*.md, MEMORY.md indexes, active plugins, skills/commands, and subagents in a single plugin pass.
 func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 	plugins := ScanClaudePlugins(s.AllowedRoots)
+	_, discovered, _ := discoverSkillsWithPlugins(s, plugins)
 	return ClaudeEnvSnapshot{
 		PrimaryWorkspaceRoot: PrimaryWorkspaceRoot(s),
 		WorkspaceRoots:       append([]string(nil), s.AllowedRoots...),
 		PromptDocuments:      DiscoverClaudePromptDocs(s),
 		Plugins:              plugins,
-		Skills:               scanClaudeSkillsWithPlugins(s, plugins),
-		Agents:               scanClaudeAgentsWithPlugins(s, plugins),
+		Skills:               claudeSkills(discovered),
+		Agents:               claudeAgents(discovered),
 	}
 }

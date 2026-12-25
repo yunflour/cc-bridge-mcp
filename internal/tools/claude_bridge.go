@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -16,14 +17,18 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
 )
+
+const claudeEnvPageBytes = 56000
 
 func buildClaudeBridgeTools(
 	cfg *core.RuntimeConfig,
@@ -60,6 +65,10 @@ func buildClaudeBridgeTools(
 						"enum":        []string{"deferred", "summary", "full"},
 						"description": "Plugin-bundled skills listing mode (overrides configured PLUGIN_SKILLS_MODE): 'deferred' (default: folds plugin skills into plugin-grouped deferredPluginSkills; discover via skill_hub action='search' and load via action='load'), 'summary' (1-line summary per plugin skill), or 'full' (full descriptions within budget).",
 					},
+					"cursor": map[string]any{
+						"type":        "string",
+						"description": "If paginated, repeat with identical options and nextCursor as cursor. Concatenate chunk strings in order to recover the full JSON.",
+					},
 					"describeTool": map[string]any{
 						"type":        "string",
 						"description": "ToolSearch equivalent: pass an upstream Sub-MCP tool name (e.g. 'seep__seep_pe_triage') or keyword to fetch its full description and inputSchema on demand.",
@@ -70,9 +79,16 @@ func buildClaudeBridgeTools(
 				if boolArg(args, "syncMcp", true) && upstreams != nil {
 					upstreams.SyncClaudeCodeServers()
 				}
+				var pending []string
+				if upstreams != nil {
+					pending = upstreams.PendingServerNames()
+				}
 				if descTarget := strings.TrimSpace(strArg(args, "describeTool")); descTarget != "" && upstreams != nil {
 					desc, ok := upstreams.DescribeTool(descTarget)
 					if !ok {
+						if len(pending) > 0 {
+							return core.ErrorResult(fmt.Errorf("upstream tool %q not found yet; retry after these servers connect: %s", descTarget, strings.Join(pending, ", ")))
+						}
 						return core.ErrorResult(fmt.Errorf("upstream Sub-MCP tool not found or offline: %s", descTarget))
 					}
 					return core.JSONResult(map[string]any{
@@ -99,14 +115,8 @@ func buildClaudeBridgeTools(
 					mcpCatalog = upstreams.CatalogMode(mcpMode)
 				}
 
-				pinnedSet := make(map[string]bool, len(s.PinnedSkills))
-				for _, p := range s.PinnedSkills {
-					if k := strings.ToLower(strings.TrimSpace(p)); k != "" {
-						pinnedSet[k] = true
-					}
-				}
 				isFoldablePluginSkill := func(sk core.ClaudeSkillEntry) bool {
-					return isPluginBundledSkill(sk) && !isSkillPinned(sk, pinnedSet)
+					return isPluginBundledSkill(sk) && !sk.Pinned
 				}
 
 				skillsOut := make([]core.ClaudeSkillEntry, 0, len(snap.Skills))
@@ -127,7 +137,7 @@ func buildClaudeBridgeTools(
 						manualOnlyCount++
 						continue
 					}
-					isPinned := isSkillPinned(sk, pinnedSet)
+					isPinned := sk.Pinned
 					if sk.OverrideMode == "name-only" && !isPinned {
 						addDeferredSkill(sk)
 						continue
@@ -174,6 +184,10 @@ func buildClaudeBridgeTools(
 					"upstreamMcpServers": mcpCatalog,
 					"dynamicRoutingRule": "Claude Code native parity: (1) Treat activeUserDirectives / promptDocuments (CLAUDE.md & rules) as top-priority environment constraints; any local edits to CLAUDE.md are pushed automatically on the next tool call. (2) User/workspace Skills & Commands carry full trigger descriptions while plugin-bundled skills fold into plugin-grouped deferredPluginSkills by default (and any skillOverrides='name-only' entries fold into deferredSkills)—call skill_hub(action='search', query=...) to search folded skills by keyword (SkillSearch parity), or skill_hub(action='load', skill_name='...' or 'plugin:skill') to read any SKILL.md and sub_file='references/...'. (3) Prefer batch_run(parallel=true) when reading multiple workspace files or running concurrent upstream Sub-MCP searches (e.g. exa + parallel). (4) PreToolUse/PostToolUse hooks execute automatically; use session_id or background=true on run_shell/external_shell for stateful shells & long jobs.",
 					"permissionPolicy":   "Operations strictly inside workspaceRoots execute automatically without confirmation. Any path, command, or sub-MCP argument outside workspaceRoots MUST use external_fs, external_shell, external_sub_mcp, or workspace_switch so Google Gemini's chat UI natively prompts the user for approval.",
+				}
+				if len(pending) > 0 {
+					out["connectingMcpServers"] = pending
+					out["mcpRetryHint"] = "The catalog is still loading. Retry claude_env(syncMcp=false) after these servers connect."
 				}
 				syncSkillFields := func() {
 					out["skillsCount"] = len(skillsOut)
@@ -222,7 +236,7 @@ func buildClaudeBridgeTools(
 				// Tier 1 (NEVER trimmed): promptDocuments (CLAUDE.md / rules / MEMORY.md)
 				// Tier 2 (Protected): user/workspace custom skills, pinned skills, plugin commands (e.g. omp:*), and subagents
 				// Tier 3 (Elastic): expanded plugin skills (when pluginSkillsMode!='deferred') -> server-level MCP instructions -> external catalog skills
-				const targetMaxBytes = 56000
+				const targetMaxBytes = claudeEnvPageBytes
 				payloadLen := func() int {
 					res := core.JSONResult(out)
 					if len(res.Content) == 0 {
@@ -284,7 +298,7 @@ func buildClaudeBridgeTools(
 
 					// Step C: Last-resort elastic trimming for unpinned non-plugin external catalog skills.
 					isElasticCatalog := func(sk core.ClaudeSkillEntry) bool {
-						return sk.Scope == "catalog" && sk.Kind != "command" && !isSkillPinned(sk, pinnedSet)
+						return sk.Scope == "catalog" && sk.Kind != "command" && !sk.Pinned
 					}
 					for _, capBytes := range []int{180, 80} {
 						if payloadLen() <= targetMaxBytes {
@@ -319,7 +333,7 @@ func buildClaudeBridgeTools(
 						}
 					}
 				}
-				return core.JSONResult(out)
+				return paginateClaudeEnvResult(out, strArg(args, "cursor"))
 			},
 		},
 		{
@@ -346,7 +360,7 @@ func buildClaudeBridgeTools(
 						"type":        "integer",
 						"minimum":     1,
 						"maximum":     50,
-						"description": "Max matching entries returned for action='search' (default 10).",
+						"description": "Max combined skills and agents for search (default 10, or 20 when filtering only by plugin).",
 					},
 					"include_manual": map[string]any{
 						"type":        "boolean",
@@ -396,89 +410,61 @@ func buildClaudeBridgeTools(
 					tokens := strings.Fields(qLower)
 					plugFilterLow := strings.ToLower(pluginFilter)
 
-					type scoredSkill struct {
-						entry core.ClaudeSkillEntry
-						score int
-					}
-					allSkills, allAgents := core.ScanClaudeSkillsAndAgents(s)
-					var skillHits []scoredSkill
-					for _, sk := range allSkills {
-						if !includeManual && (sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only") {
-							continue
-						}
-						plug := extractSkillPluginName(sk)
-						if !matchPluginFilter(plugFilterLow, plug, sk.Source, sk.Name) {
-							continue
-						}
-						sc := scoreSearchMatch(qLower, tokens, sk.Name, plug, sk.Source, sk.Description)
-						if sc <= 0 {
-							continue
-						}
-						if len(sk.Description) > 600 {
-							cut, _ := core.TruncateUTF8Bytes(sk.Description, 600)
-							sk.Description = cut + "..."
-						}
-						skillHits = append(skillHits, scoredSkill{entry: sk, score: sc})
-					}
-					sort.Slice(skillHits, func(i, j int) bool {
-						if skillHits[i].score != skillHits[j].score {
-							return skillHits[i].score > skillHits[j].score
-						}
-						return strings.ToLower(skillHits[i].entry.Name) < strings.ToLower(skillHits[j].entry.Name)
-					})
-					totalSkillMatches := len(skillHits)
-					if len(skillHits) > limit {
-						skillHits = skillHits[:limit]
-					}
-					matchedSkills := make([]core.ClaudeSkillEntry, 0, len(skillHits))
-					for _, h := range skillHits {
-						matchedSkills = append(matchedSkills, h.entry)
-					}
-
-					type scoredAgent struct {
-						entry core.ClaudeAgentEntry
-						score int
-					}
-					var agentHits []scoredAgent
-					for _, ag := range allAgents {
-						plug := ""
-						if strings.HasPrefix(ag.Source, "plugin/") {
-							rest := strings.TrimPrefix(ag.Source, "plugin/")
-							plug, _, _ = strings.Cut(rest, "/")
-						}
-						if !matchPluginFilter(plugFilterLow, plug, ag.Source, ag.Name) {
-							continue
-						}
-						sc := scoreSearchMatch(qLower, tokens, ag.Name, plug, ag.Source, ag.Description)
-						if sc <= 0 {
-							continue
-						}
-						agentHits = append(agentHits, scoredAgent{entry: ag, score: sc})
-					}
-					sort.Slice(agentHits, func(i, j int) bool {
-						if agentHits[i].score != agentHits[j].score {
-							return agentHits[i].score > agentHits[j].score
-						}
-						return strings.ToLower(agentHits[i].entry.Name) < strings.ToLower(agentHits[j].entry.Name)
-					})
-					if len(agentHits) > limit {
-						agentHits = agentHits[:limit]
-					}
-					matchedAgents := make([]core.ClaudeAgentEntry, 0, len(agentHits))
-					for _, h := range agentHits {
-						matchedAgents = append(matchedAgents, h.entry)
-					}
-
-					return core.JSONResult(map[string]any{
-						"ok":           true,
-						"query":        rawQuery,
-						"plugin":       pluginFilter,
-						"totalMatches": totalSkillMatches,
-						"count":        len(matchedSkills),
-						"skills":       matchedSkills,
-						"agentsCount":  len(matchedAgents),
-						"agents":       matchedAgents,
-					})
+                    // 共用一个排序和名额池，避免低分技能挤掉同名精确匹配的代理。
+                    type match struct {
+                        score int
+                        name string
+                        skill *core.ClaudeSkillEntry
+                        agent *core.ClaudeAgentEntry
+                    }
+                    allSkills, allAgents := core.ScanClaudeSkillsAndAgents(s)
+                    var hits []match
+                    for i := range allSkills {
+                        sk := &allSkills[i]
+                        if !includeManual && (sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only") {
+                            continue
+                        }
+                        plug := extractSkillPluginName(*sk)
+                        if plugFilterLow != "" && !strings.EqualFold(plug, plugFilterLow) {
+                            continue
+                        }
+                        if score := scoreSearchMatch(qLower, tokens, sk.Name, plug, sk.Source, sk.Description); score > 0 {
+                            hits = append(hits, match{score: score, name: strings.ToLower(sk.Name), skill: sk})
+                        }
+                    }
+                    for i := range allAgents {
+                        ag := &allAgents[i]
+                        plug := agentPluginName(*ag)
+                        if plugFilterLow != "" && !strings.EqualFold(plug, plugFilterLow) {
+                            continue
+                        }
+                        if score := scoreSearchMatch(qLower, tokens, ag.Name, plug, ag.Source, ag.Description); score > 0 {
+                            hits = append(hits, match{score: score, name: strings.ToLower(ag.Name), agent: ag})
+                        }
+                    }
+                    sort.SliceStable(hits, func(i,j int) bool {
+                        if hits[i].score != hits[j].score { return hits[i].score > hits[j].score }
+                        return hits[i].name < hits[j].name
+                    })
+                    matchedSkills := make([]core.ClaudeSkillEntry, 0)
+                    matchedAgents := make([]core.ClaudeAgentEntry, 0)
+                    for _, h := range hits[:min(limit, len(hits))] {
+                        if h.skill != nil {
+                            sk := *h.skill
+                            if cut, truncated := core.TruncateUTF8Bytes(sk.Description, 600); truncated {
+                                sk.Description = cut + "..."
+                            }
+                            matchedSkills = append(matchedSkills, sk)
+                        } else {
+                            matchedAgents = append(matchedAgents, *h.agent)
+                        }
+                    }
+                    return core.JSONResult(map[string]any{
+                        "ok": true, "query": rawQuery, "plugin": pluginFilter,
+                        "totalMatches": len(hits),
+                        "count": len(matchedSkills), "skills": matchedSkills,
+                        "agentsCount": len(matchedAgents), "agents": matchedAgents,
+                    })
 				case "list", "":
 					includeManual := boolArg(args, "include_manual", false)
 					rawQuery := strings.TrimSpace(strArg(args, "query"))
@@ -494,7 +480,7 @@ func buildClaudeBridgeTools(
 							continue
 						}
 						plug := extractSkillPluginName(sk)
-						if !matchPluginFilter(plugFilterLow, plug, sk.Source, sk.Name) {
+						if plugFilterLow != "" && !strings.EqualFold(plug, plugFilterLow) {
 							continue
 						}
 						if len(tokens) > 0 && scoreSearchMatch(qLower, tokens, sk.Name, plug, sk.Source, sk.Description) <= 0 {
@@ -504,13 +490,9 @@ func buildClaudeBridgeTools(
 					}
 					agents := make([]core.ClaudeAgentEntry, 0, len(allAgents))
 					for _, ag := range allAgents {
-						plug := ""
-						if strings.HasPrefix(ag.Source, "plugin/") {
-							rest := strings.TrimPrefix(ag.Source, "plugin/")
-							plug, _, _ = strings.Cut(rest, "/")
-						}
-						if !matchPluginFilter(plugFilterLow, plug, ag.Source, ag.Name) {
-							continue
+						plug := agentPluginName(ag)
+                        if plugFilterLow != "" && !strings.EqualFold(plug, plugFilterLow) {
+                            continue
 						}
 						if len(tokens) > 0 && scoreSearchMatch(qLower, tokens, ag.Name, plug, ag.Source, ag.Description) <= 0 {
 							continue
@@ -548,7 +530,10 @@ func buildClaudeBridgeTools(
 					sk, ok := core.FindClaudeSkill(s, strArg(args, "skill_name"))
 					if !ok {
 						// Seamlessly fall back to subagent lookup if skill_name names an agent (e.g. "omp:conductor")
-						if ag, aok := core.FindClaudeAgent(s, strArg(args, "skill_name")); aok {
+						if core.SkillNameReserved(s, strArg(args, "skill_name")) {
+ return core.ErrorResult(fmt.Errorf("skill disabled or ambiguous: %s", strArg(args, "skill_name")))
+}
+ if ag, aok := core.FindClaudeAgent(s, strArg(args, "skill_name")); aok {
 							raw, err := os.ReadFile(ag.AgentFile)
 							if err != nil {
 								return core.ErrorResult(err)
@@ -594,14 +579,7 @@ func buildClaudeBridgeTools(
 						"truncated": truncated,
 					})
 				case "run_script":
-					if !s.AllowShell {
-						return core.ErrorResult(fmt.Errorf("shell execution is disabled (ALLOW_SHELL=0)"))
-					}
-					scriptArgs := strSliceArg(args, "args")
-					if err := cfg.CheckShellInsideWorkspace(strings.Join(scriptArgs, " ")); err != nil {
-						return core.ErrorResult(fmt.Errorf("%w（请改调 external_sub_mcp 的 action='run_skill_script'）", err))
-					}
-					return executeClaudeSkillScript(cfg, strArg(args, "skill_name"), strArg(args, "script_name"), scriptArgs)
+					return executeClaudeSkillScript(cfg, strArg(args, "skill_name"), strArg(args, "script_name"), strSliceArg(args, "args"), false)
 				default:
 					return core.ErrorResult(fmt.Errorf("unsupported skill_hub action: %s", action))
 				}
@@ -906,10 +884,7 @@ func buildClaudeBridgeTools(
 					}
 					return res
 				case "run_skill_script":
-					if !cfg.State().AllowShell {
-						return core.ErrorResult(fmt.Errorf("shell execution is disabled (ALLOW_SHELL=0)"))
-					}
-					return executeClaudeSkillScript(cfg, strArg(args, "skill_name"), strArg(args, "script_name"), strSliceArg(args, "args"))
+					return executeClaudeSkillScript(cfg, strArg(args, "skill_name"), strArg(args, "script_name"), strSliceArg(args, "args"), true)
 				default:
 					return core.ErrorResult(fmt.Errorf("unsupported external_sub_mcp action: %s", action))
 				}
@@ -1010,27 +985,6 @@ func extractSkillPluginName(sk core.ClaudeSkillEntry) string {
 	return ""
 }
 
-func isSkillPinned(sk core.ClaudeSkillEntry, pinnedSet map[string]bool) bool {
-	if len(pinnedSet) == 0 {
-		return false
-	}
-	nameLow := strings.ToLower(strings.TrimSpace(sk.Name))
-	if pinnedSet[nameLow] {
-		return true
-	}
-	if plug := extractSkillPluginName(sk); plug != "" && !strings.Contains(nameLow, ":") {
-		if pinnedSet[strings.ToLower(plug)+":"+nameLow] {
-			return true
-		}
-	}
-	if _, short, ok := strings.Cut(nameLow, ":"); ok && short != "" {
-		if pinnedSet[short] {
-			return true
-		}
-	}
-	return false
-}
-
 func isPluginBundledSkill(sk core.ClaudeSkillEntry) bool {
 	if sk.Kind == "command" {
 		return false
@@ -1041,17 +995,11 @@ func isPluginBundledSkill(sk core.ClaudeSkillEntry) bool {
 		strings.HasPrefix(sk.Source, "plugin-")
 }
 
-func matchPluginFilter(filterLow, plugin, source, name string) bool {
-	if filterLow == "" {
-		return true
-	}
-	if strings.EqualFold(plugin, filterLow) {
-		return true
-	}
-	if strings.Contains(strings.ToLower(source), filterLow) {
-		return true
-	}
-	return strings.HasPrefix(strings.ToLower(name), filterLow+":")
+func agentPluginName(ag core.ClaudeAgentEntry) string {
+    source, ok := strings.CutPrefix(ag.Source, "plugin/")
+    if !ok {return ""}
+    name, _, _ := strings.Cut(source, "/")
+    return name
 }
 
 func scoreSearchMatch(qLower string, tokens []string, name, plugin, source, desc string) int {
@@ -1104,6 +1052,70 @@ func compactSkillSummary(desc string, maxBytes int) string {
 	return core.CompactFirstLineSummary(desc, maxBytes)
 }
 
+func paginateClaudeEnvResult(out map[string]any, rawCursor string) core.ToolResult {
+	fullBytes, err := json.Marshal(out)
+	if err != nil {
+		return core.ErrorResult(err)
+	}
+	fullStr := string(fullBytes)
+	cursor := strings.TrimSpace(rawCursor)
+	if len(fullStr) <= claudeEnvPageBytes && cursor == "" {
+		return core.TextResult(fullStr)
+	}
+
+	offset := 0
+	if cursor != "" {
+		n, perr := strconv.Atoi(cursor)
+		if perr != nil || n < 0 || n >= len(fullStr) || !utf8.RuneStart(fullStr[n]) {
+			return core.ErrorResult(fmt.Errorf("invalid claude_env cursor %q (totalBytes=%d)", cursor, len(fullStr)))
+		}
+		offset = n
+	}
+
+	rem := fullStr[offset:]
+	chunkBudget := 42000
+	if chunkBudget > len(rem) {
+		chunkBudget = len(rem)
+	}
+
+	var encoded []byte
+	for {
+		chunk, _ := core.TruncateUTF8Bytes(rem, chunkBudget)
+		if len(chunk) == 0 && len(rem) > 0 {
+			_, size := utf8.DecodeRuneInString(rem)
+			chunk = rem[:size]
+		}
+		nextOffset := offset + len(chunk)
+		hasMore := nextOffset < len(fullStr)
+		nextCursor := ""
+		if hasMore {
+			nextCursor = strconv.Itoa(nextOffset)
+		}
+		page := map[string]any{
+			"ok":             true,
+			"paginated":      true,
+			"budgetExceeded": len(fullStr) > claudeEnvPageBytes,
+			"budgetMaxBytes": claudeEnvPageBytes,
+			"totalBytes":     len(fullStr),
+			"offset":         offset,
+			"chunkBytes":     len(chunk),
+			"hasMore":        hasMore,
+			"nextCursor":     nextCursor,
+			"hint":           "Protected CLAUDE.md / user skills exceeded the single-response 56 KB budget without silent truncation. Repeat claude_env with identical options and cursor=nextCursor until hasMore=false, then concatenate chunk strings in order to recover the complete JSON.",
+			"chunk":          chunk,
+		}
+		encoded, err = json.Marshal(page)
+		if err != nil {
+			return core.ErrorResult(err)
+		}
+		if len(encoded) <= claudeEnvPageBytes || chunkBudget <= 4000 {
+			break
+		}
+		chunkBudget = chunkBudget * 4 / 5
+	}
+	return core.TextResult(string(encoded))
+}
+
 func isWorkspaceBatchAllowedTool(name string) bool {
 	if strings.Contains(name, "__") {
 		return true
@@ -1120,20 +1132,43 @@ func isWorkspaceBatchAllowedTool(name string) bool {
 	}
 }
 
-func executeClaudeSkillScript(cfg *core.RuntimeConfig, skillName, scriptName string, scriptArgs []string) core.ToolResult {
+func executeClaudeSkillScript(cfg *core.RuntimeConfig, skillName, scriptName string, scriptArgs []string, external bool) core.ToolResult {
 	s := cfg.State()
+	if !s.AllowShell {
+		return core.ErrorResult(fmt.Errorf("shell execution is disabled (ALLOW_SHELL=0)"))
+	}
 	sk, ok := core.FindClaudeSkill(s, skillName)
 	if !ok {
 		return core.ErrorResult(fmt.Errorf("skill not found: %s", skillName))
 	}
-	cleanScript := filepath.Base(strings.TrimSpace(scriptName))
-	if cleanScript == "" || cleanScript == "." || cleanScript == ".." {
-		return core.ErrorResult(fmt.Errorf("script_name is required"))
+	cleanScript := strings.TrimSpace(scriptName)
+	if !filepath.IsLocal(cleanScript) || filepath.Base(cleanScript) != cleanScript || cleanScript == "." || strings.ContainsAny(cleanScript, `/\:`) {
+		return core.ErrorResult(fmt.Errorf("script_name must be a filename under scripts/"))
 	}
-	scriptFull := filepath.Join(sk.SkillDir, "scripts", cleanScript)
+	// 只校验 argv 或设置工作目录都不能保证脚本本身位于工作区内。
+	skillRoot, err := filepath.EvalSymlinks(sk.SkillDir)
+	if err != nil {
+		return core.ErrorResult(err)
+	}
+	scripts := filepath.Join(skillRoot, "scripts")
+	scriptFull, err := cfg.ResolveExternalApprovedPath(filepath.Join(scripts, cleanScript), true)
+	if err != nil {
+		return core.ErrorResult(err)
+	}
+	if !core.IsPathInside(scripts, scriptFull) {
+		return core.ErrorResult(fmt.Errorf("script resolves outside skill scripts directory"))
+	}
 	st, err := os.Stat(scriptFull)
-	if err != nil || st.IsDir() {
+	if err != nil || !st.Mode().IsRegular() {
 		return core.ErrorResult(fmt.Errorf("script not found in skill %s: scripts/%s", sk.Name, cleanScript))
+	}
+	if !external && s.GeminiNativeApproval {
+		if !core.IsInsideAnyRoot(s.AllowedRoots, scriptFull) {
+			return core.ErrorResult(fmt.Errorf("脚本位于工作区外，请改调 external_sub_mcp 的 action='run_skill_script' 审批执行"))
+		}
+		if err := cfg.CheckShellInsideWorkspace(strings.Join(scriptArgs, " ")); err != nil {
+			return core.ErrorResult(fmt.Errorf("%w（请改调 external_sub_mcp 的 action='run_skill_script'）", err))
+		}
 	}
 
 	cwd := s.Cwd

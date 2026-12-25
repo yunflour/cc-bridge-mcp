@@ -50,6 +50,7 @@ type Router struct {
 	planGate       *tools.PlanGateManager
 	onToolsChanged func()
 
+	skillsMu       sync.Mutex // Orders discovery and publication of the skill cache.
 	slowMu         sync.RWMutex
 	slowCache      adminSlowSnapshot
 	slowRefreshing bool
@@ -128,12 +129,13 @@ func (u *Router) refreshAdminSlowCache() {
 		u.slowMu.Unlock()
 	}()
 
-	s := u.config.State()
 	engines := agents.DetectEngines(nil)
-	_, skills, skillSources := core.DiscoverSkillsDetailed(s)
 	autostart := core.AutostartStatus()
 	quota := u.hub.QuotaOverview()
 
+	u.skillsMu.Lock()
+	defer u.skillsMu.Unlock()
+	_, skills, skillSources := core.DiscoverSkillsDetailed(u.config.State())
 	u.slowMu.Lock()
 	u.slowCache = adminSlowSnapshot{
 		engines:      engines,
@@ -798,11 +800,13 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			warm := !u.slowCache.updatedAt.IsZero() || u.slowCache.skills != nil
 			u.slowMu.RUnlock()
 			if warm {
+				u.skillsMu.Lock()
 				_, skills, sources := core.DiscoverSkillsDetailed(u.config.State())
 				u.slowMu.Lock()
 				u.slowCache.skills = skills
 				u.slowCache.skillSources = sources
 				u.slowMu.Unlock()
+				u.skillsMu.Unlock()
 			}
 		}
 		var tlsStatus any
@@ -1040,37 +1044,53 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
 			return
 		}
-		u.config.UpdateState(func(st *core.ConfigState) {
+		u.skillsMu.Lock()
+		defer u.skillsMu.Unlock()
+
+		// A partial legacy request can use a bare name while the opposite list
+		// uses the stable key. Match aliases only when discovery exposes one.
+		current := u.config.State()
+		aliases := make(map[string]string)
+		if (req.EnabledSkills != nil && req.DisabledSkills == nil && len(current.DisabledSkills) > 0) ||
+			(req.DisabledSkills != nil && req.EnabledSkills == nil && len(current.EnabledSkills) > 0) {
+			_, skills, _ := core.DiscoverSkillsDetailed(current)
+			for _, sk := range skills {
+				if sk.Name != sk.ConfigKey {
+					aliases[strings.ToLower(sk.Name)] = strings.ToLower(sk.ConfigKey)
+				}
+			}
+		}
+		pruneOpposite := func(existing, changed []string) []string {
+			keyOf := func(name string) string {
+				key := strings.ToLower(strings.TrimSpace(name))
+				if stable, ok := aliases[key]; ok {
+					return stable
+				}
+				return key
+			}
+			keys := make(map[string]struct{}, len(changed))
+			for _, name := range changed {
+				keys[keyOf(name)] = struct{}{}
+			}
+			kept := make([]string, 0, len(existing))
+			for _, name := range existing {
+				if _, ok := keys[keyOf(name)]; !ok {
+					kept = append(kept, name)
+				}
+			}
+			return kept
+		}
+		if err := u.config.UpdateStateAndPersistToEnv(func(st *core.ConfigState) {
 			if req.EnabledSkills != nil {
 				st.EnabledSkills = req.EnabledSkills
 				if req.DisabledSkills == nil && len(st.DisabledSkills) > 0 {
-					enSet := make(map[string]struct{}, len(req.EnabledSkills))
-					for _, n := range req.EnabledSkills {
-						enSet[strings.ToLower(strings.TrimSpace(n))] = struct{}{}
-					}
-					keptDis := make([]string, 0, len(st.DisabledSkills))
-					for _, d := range st.DisabledSkills {
-						if _, reEnabled := enSet[strings.ToLower(strings.TrimSpace(d))]; !reEnabled {
-							keptDis = append(keptDis, d)
-						}
-					}
-					st.DisabledSkills = keptDis
+					st.DisabledSkills = pruneOpposite(st.DisabledSkills, req.EnabledSkills)
 				}
 			}
 			if req.DisabledSkills != nil {
 				st.DisabledSkills = req.DisabledSkills
 				if req.EnabledSkills == nil && len(st.EnabledSkills) > 0 {
-					disSet := make(map[string]struct{}, len(req.DisabledSkills))
-					for _, n := range req.DisabledSkills {
-						disSet[strings.ToLower(strings.TrimSpace(n))] = struct{}{}
-					}
-					keptEn := make([]string, 0, len(st.EnabledSkills))
-					for _, e := range st.EnabledSkills {
-						if _, nowDisabled := disSet[strings.ToLower(strings.TrimSpace(e))]; !nowDisabled {
-							keptEn = append(keptEn, e)
-						}
-					}
-					st.EnabledSkills = keptEn
+					st.EnabledSkills = pruneOpposite(st.EnabledSkills, req.DisabledSkills)
 				}
 			}
 			if req.PinnedSkills != nil {
@@ -1079,8 +1099,10 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			if req.PluginSkillsMode != nil {
 				st.PluginSkillsMode = core.NormalizePluginSkillsMode(*req.PluginSkillsMode)
 			}
-		})
-		_ = u.config.PersistToEnv()
+		}); err != nil {
+			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": t("api.err.save_env_failed", err.Error())}, nil)
+			return
+		}
 		nextState := u.config.State()
 		_, skills, sources := core.DiscoverSkillsDetailed(nextState)
 		u.slowMu.Lock()
@@ -1095,31 +1117,39 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"pluginSkillsMode": core.NormalizePluginSkillsMode(nextState.PluginSkillsMode),
 			"skills":           skills,
 			"sources":          sources,
+			"savedAt":          time.Now().Format(time.RFC3339),
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/skills/list":
+		u.skillsMu.Lock()
+		s = u.config.State()
 		primaryDir, skills, sources := core.DiscoverSkillsDetailed(s)
 		u.slowMu.Lock()
 		u.slowCache.skills = skills
 		u.slowCache.skillSources = sources
 		u.slowMu.Unlock()
+		u.skillsMu.Unlock()
 		core.SendJSON(w, http.StatusOK, map[string]any{
 			"ok":               true,
 			"primarySkillDir":  primaryDir,
+			"enabledSkills":    s.EnabledSkills,
+			"disabledSkills":   s.DisabledSkills,
+			"pinnedSkills":     s.PinnedSkills,
 			"pluginSkillsMode": core.NormalizePluginSkillsMode(s.PluginSkillsMode),
 			"skills":           skills,
 			"sources":          sources,
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/skills/read":
-		target := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("name")))
-		if target == "" {
+		target := strings.TrimSpace(r.URL.Query().Get("name"))
+		configKey := strings.TrimSpace(r.URL.Query().Get("configKey"))
+		if target == "" && configKey == "" {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": t("api.err.missing_skill_name")}, nil)
 			return
 		}
 		_, skills, _ := core.DiscoverSkillsDetailed(s)
 		for _, sk := range skills {
-			if strings.ToLower(sk.Name) == target {
+			if (configKey != "" && strings.EqualFold(sk.ConfigKey, configKey)) || (configKey == "" && strings.EqualFold(sk.Name, target)) {
 				raw, err := os.ReadFile(sk.Path)
 				if err != nil {
 					core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -1143,16 +1173,18 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			Name string `json:"name"`
+			Name      string `json:"name"`
+			ConfigKey string `json:"configKey"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
 			return
 		}
-		target := strings.ToLower(strings.TrimSpace(req.Name))
+		target := strings.TrimSpace(req.Name)
+		configKey := strings.TrimSpace(req.ConfigKey)
 		_, skills, _ := core.DiscoverSkillsDetailed(s)
 		for _, sk := range skills {
-			if strings.ToLower(sk.Name) == target {
+			if (configKey != "" && strings.EqualFold(sk.ConfigKey, configKey)) || (configKey == "" && strings.EqualFold(sk.Name, target)) {
 				if err := tools.OpenInOS(sk.Dir); err != nil {
 					core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
 					return

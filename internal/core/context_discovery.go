@@ -11,6 +11,7 @@ import (
 // DiscoveredSkill describes a local SKILL.md discovered on the host.
 type DiscoveredSkill struct {
 	Name                   string `json:"name"`
+	ConfigKey              string `json:"configKey"`
 	Description            string `json:"description"`
 	Path                   string `json:"path"`
 	Dir                    string `json:"dir"`
@@ -25,6 +26,7 @@ type DiscoveredSkill struct {
 	Pinned                 bool   `json:"pinned"`
 	ClaudeScope            string `json:"-"`
 	ClaudeSource           string `json:"-"`
+	agent                  *ClaudeAgentEntry
 }
 
 // SkillCandidateDir describes a standard skill directory on disk.
@@ -115,18 +117,16 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 	home, _ := os.UserHomeDir()
 	claudeSettings := LoadClaudeSettings(s.AllowedRoots)
 	pluginMode := NormalizePluginSkillsMode(s.PluginSkillsMode)
-	enabledSet := make(map[string]struct{}, len(s.EnabledSkills))
-	for _, e := range s.EnabledSkills {
-		enabledSet[strings.ToLower(strings.TrimSpace(e))] = struct{}{}
+	skillSet := func(keys []string) map[string]bool {
+		set := make(map[string]bool, len(keys))
+		for _, key := range keys {
+			set[strings.ToLower(strings.TrimSpace(key))] = true
+		}
+		return set
 	}
-	disabledSet := make(map[string]struct{}, len(s.DisabledSkills))
-	for _, d := range s.DisabledSkills {
-		disabledSet[strings.ToLower(strings.TrimSpace(d))] = struct{}{}
-	}
-	pinnedSet := make(map[string]struct{}, len(s.PinnedSkills))
-	for _, p := range s.PinnedSkills {
-		pinnedSet[strings.ToLower(strings.TrimSpace(p))] = struct{}{}
-	}
+	enabledSet := skillSet(s.EnabledSkills)
+	disabledSet := skillSet(s.DisabledSkills)
+	pinnedSet := skillSet(s.PinnedSkills)
 
 	type scanItem struct {
 		id              string
@@ -265,7 +265,7 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 		addScanDir("gemini", "Gemini", filepath.Join(home, ".gemini", "skills"), "catalog", "gemini")
 	}
 
-	seen := make(map[string]struct{})
+	seen := make(map[string]int)
 	seenFiles := make(map[string]struct{})
 	sourceCounts := make(map[string]int)
 	var sourceOrder []SkillCandidateDir
@@ -281,57 +281,35 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 		sourceCounts[item.id]++
 	}
 
-	addDiscovered := func(item scanItem, name string, meta SkillFrontmatterMeta, skillFile, skillDir string) bool {
-		if skillFile != "" {
-			fk := normComparePath(skillFile)
-			if _, fdup := seenFiles[fk]; fdup {
-				return false
-			}
-		}
-		key := strings.ToLower(name)
-		if _, dup := seen[key]; dup {
-			if item.pluginName != "" && item.kind == "" && !strings.Contains(name, ":") {
-				name = item.pluginName + ":" + name
-				key = strings.ToLower(name)
-				if _, stillDup := seen[key]; stillDup {
-					return false
-				}
-			} else {
-				return false
-			}
-		}
-		seen[key] = struct{}{}
-		if skillFile != "" {
-			seenFiles[normComparePath(skillFile)] = struct{}{}
-		}
-		_, isExplicitEnabled := enabledSet[key]
-		_, isExplicitDisabled := disabledSet[key]
-		if item.pluginName != "" && !strings.Contains(key, ":") {
-			prefKey := strings.ToLower(item.pluginName) + ":" + key
-			if _, ok := enabledSet[prefKey]; ok {
-				isExplicitEnabled = true
-			}
-			if _, ok := disabledSet[prefKey]; ok {
-				isExplicitDisabled = true
-			}
-		}
-		ov := ResolveSkillOverride(claudeSettings.SkillOverrides, name, item.pluginName)
-		isEnabled := !isExplicitDisabled && (isExplicitEnabled || s.AutoEnableSkills) && ov != "off"
-		_, isPinned := pinnedSet[key]
-		if !isPinned && item.pluginName != "" && !strings.Contains(key, ":") {
-			_, isPinned = pinnedSet[strings.ToLower(item.pluginName)+":"+key]
+	addDiscovered := func(item scanItem, name string, meta SkillFrontmatterMeta, skillFile, skillDir string, agent *ClaudeAgentEntry) bool {
+		// 同一 marketplace 下的不同插件可以声明同一个文件。
+		fk := strings.ToLower(item.pluginName) + "\x00" + normComparePath(skillFile)
+		if _, dup := seenFiles[fk]; dup {
+			return false
 		}
 		isPlugSkill := item.pluginName != "" && item.kind == ""
-		ctxMode := "expanded"
-		if !isEnabled {
-			ctxMode = "disabled"
-		} else if meta.DisableModelInvocation || ov == "user-invocable-only" {
-			ctxMode = "manual-only"
-		} else if (ov == "name-only" && !isPinned) || (isPlugSkill && !isPinned && pluginMode == "deferred") {
-			ctxMode = "folded"
-		} else if isPlugSkill && !isPinned && pluginMode == "summary" {
-			ctxMode = "summary"
+		configKey := name
+		if isPlugSkill {
+			configKey = item.pluginName + ":" + name
 		}
+		key := strings.ToLower(configKey)
+		if _, dup := seen[key]; dup {
+			return false
+		}
+		if isPlugSkill {
+			short := strings.ToLower(name)
+			if prev, dup := seen[short]; dup {
+				// 用户保留裸名；插件之间重名时双方都使用完整名称。
+				if skills[prev].IsPluginSkill {
+					skills[prev].Name = skills[prev].ConfigKey
+				}
+				name = configKey
+			} else {
+				seen[short] = len(skills)
+			}
+		}
+		seen[key] = len(skills)
+		seenFiles[fk] = struct{}{}
 		cScope := item.claudeScope
 		if cScope == "" {
 			cScope = "catalog"
@@ -342,6 +320,7 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 		}
 		skills = append(skills, DiscoveredSkill{
 			Name:                   name,
+			ConfigKey:              configKey,
 			Description:            meta.Description,
 			Path:                   skillFile,
 			Dir:                    skillDir,
@@ -350,11 +329,8 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 			Kind:                   item.kind,
 			IsPluginSkill:          isPlugSkill,
 			DisableModelInvocation: meta.DisableModelInvocation,
-			OverrideMode:           ov,
-			ContextMode:            ctxMode,
-			Disabled:               !isEnabled,
-			Pinned:                 isPinned,
 			ClaudeScope:            cScope,
+			agent:                  agent,
 			ClaudeSource:           cSource,
 		})
 		return true
@@ -375,7 +351,7 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 				name = trimmed
 			}
 		}
-		return addDiscovered(item, name, meta, skillFile, skillDir)
+		return addDiscovered(item, name, meta, skillFile, skillDir, nil)
 	}
 
 	trySkillDir := func(item scanItem, skillDir string) bool {
@@ -387,16 +363,32 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 		if err != nil {
 			return false
 		}
-		relName := relativeCommandName(baseRoot, mdPath)
-		meta := ParseSkillFrontmatterMeta(string(b))
+		raw := string(b)
+		meta := ParseSkillFrontmatterMeta(raw)
 		fmName := meta.Name
 		if fmName == "" {
-			fmName = relName
+			fmName = relativeCommandName(baseRoot, mdPath)
+		}
+		if item.kind == "agent" {
+			// 配置键使用 [plugin:]agent:name，运行时仍展示 [plugin:]name。
+			prefix := strings.TrimSuffix(item.namespacePrefix, "agent:")
+			if strings.HasPrefix(strings.ToLower(fmName), strings.ToLower(prefix)) {
+				fmName = fmName[len(prefix):]
+			}
+			if strings.HasPrefix(strings.ToLower(fmName), "agent:") {
+				fmName = fmName[len("agent:"):]
+			}
+			model, tools := parseAgentOptions(raw)
+			agent := &ClaudeAgentEntry{
+				Name: prefix + fmName, Description: meta.Description, Model: model, Tools: tools,
+				Scope: item.claudeScope, Source: item.claudeSource, AgentFile: mdPath,
+			}
+			return addDiscovered(item, item.namespacePrefix+fmName, meta, mdPath, filepath.Dir(mdPath), agent)
 		}
 		if item.namespacePrefix != "" && !strings.HasPrefix(strings.ToLower(fmName), strings.ToLower(item.namespacePrefix)) {
 			fmName = item.namespacePrefix + fmName
 		}
-		return addDiscovered(item, fmName, meta, mdPath, filepath.Dir(mdPath))
+		return addDiscovered(item, fmName, meta, mdPath, filepath.Dir(mdPath), nil)
 	}
 
 	for _, item := range scanDirs {
@@ -473,6 +465,29 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 					recordSourceHit(item)
 				}
 			}
+		}
+	}
+	// 全部名称消歧后再读取旧展示名，避免同一个裸名同时控制多个条目。
+	for i := range skills {
+		sk := &skills[i]
+		key, name := strings.ToLower(sk.ConfigKey), strings.ToLower(sk.Name)
+		if sk.Kind != "agent" {
+			sk.OverrideMode = ResolveSkillOverride(claudeSettings.SkillOverrides, sk.Name, sk.Plugin)
+		}
+		sk.Pinned = pinnedSet[key] || pinnedSet[name]
+		enabled := s.AutoEnableSkills || enabledSet[key] || enabledSet[name]
+		sk.Disabled = !enabled || disabledSet[key] || disabledSet[name] || sk.OverrideMode == "off"
+		switch {
+		case sk.Disabled:
+			sk.ContextMode = "disabled"
+		case sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only":
+			sk.ContextMode = "manual-only"
+		case !sk.Pinned && (sk.OverrideMode == "name-only" || (sk.IsPluginSkill && pluginMode == "deferred")):
+			sk.ContextMode = "folded"
+		case !sk.Pinned && sk.IsPluginSkill && pluginMode == "summary":
+			sk.ContextMode = "summary"
+		default:
+			sk.ContextMode = "expanded"
 		}
 	}
 	for _, sc := range sourceOrder {

@@ -109,22 +109,6 @@ func ConnectWithOAuth(ctx context.Context, cfg ServerConfig, workspaceRoots []st
 		rawURL:         rawURL,
 	}
 
-	var err error
-	switch cfg.Transport {
-	case "stdio":
-		err = c.startStdio()
-	case "sse":
-		err = c.startSSE(ctx)
-	case "http":
-		// Stateless/Streamable HTTP requires no persistent open before initialize.
-	default:
-		err = fmt.Errorf("unsupported transport: %s", cfg.Transport)
-	}
-	if err != nil {
-		c.Close()
-		return nil, nil, err
-	}
-
 	timeoutMs := cfg.TimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = DefaultTimeoutMs
@@ -134,6 +118,25 @@ func ConnectWithOAuth(ctx context.Context, cfg ServerConfig, workspaceRoots []st
 	}
 	initCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
+
+	var err error
+	switch cfg.Transport {
+	case "stdio":
+		err = c.startStdio()
+	case "sse":
+		err = c.startSSE(initCtx)
+		if initCtx.Err() != nil {
+			err = fmt.Errorf("SSE connect: %w", initCtx.Err())
+		}
+	case "http":
+		// Stateless/Streamable HTTP requires no persistent open before initialize.
+	default:
+		err = fmt.Errorf("unsupported transport: %s", cfg.Transport)
+	}
+	if err != nil {
+		c.Close()
+		return nil, nil, err
+	}
 
 	initParams := map[string]any{
 		"protocolVersion": core.DefaultProtocolVersion,
@@ -484,6 +487,9 @@ func (c *Client) readStdioLoop(r io.Reader) {
 func (c *Client) startSSE(ctx context.Context) error {
 	sseCtx, cancel := context.WithCancel(context.Background())
 	c.sseCancel = cancel
+	// Bound the GET (including response headers) but keep a successful stream alive.
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
 
 	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, c.cfg.URL, nil)
 	if err != nil {
@@ -527,8 +533,6 @@ func (c *Client) startSSE(ctx context.Context) error {
 	endpointCh := make(chan string, 1)
 	go c.readSSELoop(resp.Body, endpointCh)
 
-	waitCtx, waitCancel := context.WithTimeout(ctx, time.Duration(c.cfg.TimeoutMs)*time.Millisecond)
-	defer waitCancel()
 	select {
 	case ep, ok := <-endpointCh:
 		if !ok || ep == "" {
@@ -540,8 +544,8 @@ func (c *Client) startSSE(ctx context.Context) error {
 		}
 		c.sseEndpoint = resolved
 		return nil
-	case <-waitCtx.Done():
-		return fmt.Errorf("timed out waiting for SSE endpoint event")
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for SSE endpoint event: %w", ctx.Err())
 	}
 }
 
@@ -702,7 +706,7 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 		_, err = c.stdin.Write(append(payload, '\n'))
 		return err
 	case "http":
-		resp, err := c.postHTTP(ctx, c.cfg.URL, payload)
+		resp, err := c.postHTTP(ctx, payload)
 		if err != nil {
 			return err
 		}
@@ -717,7 +721,7 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 }
 
 func (c *Client) callStreamableHTTP(ctx context.Context, expectedID int64, method string, payload []byte, allowSessionRetry bool) (json.RawMessage, error) {
-	resp, err := c.postHTTP(ctx, c.cfg.URL, payload)
+	resp, err := c.postHTTP(ctx, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -764,11 +768,15 @@ func (c *Client) callStreamableHTTP(ctx context.Context, expectedID int64, metho
 				return c.callStreamableHTTP(ctx, expectedID, method, payload, false)
 			}
 		}
-		if method == "initialize" && !hasNonEmptyAuthHeader(c.cfg.Headers) {
-			if anonURL, changed := SanitizeExaAnonymousURL(c.cfg.URL); changed {
-				c.mu.Lock()
+		if method == "initialize" {
+			c.mu.Lock()
+			anonURL, changed := SanitizeExaAnonymousURL(c.cfg.URL)
+			changed = changed && !hasNonEmptyAuthHeader(c.cfg.Headers)
+			if changed {
 				c.cfg.URL = anonURL
-				c.mu.Unlock()
+			}
+			c.mu.Unlock()
+			if changed {
 				return c.callStreamableHTTP(ctx, expectedID, method, payload, false)
 			}
 		}
@@ -785,22 +793,30 @@ func (c *Client) callStreamableHTTP(ctx context.Context, expectedID int64, metho
 	return decodeRPCReply(body)
 }
 
-func (c *Client) postHTTP(ctx context.Context, targetURL string, payload []byte) (*http.Response, error) {
+func (c *Client) postHTTP(ctx context.Context, payload []byte) (*http.Response, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("upstream MCP server %q is closed", c.cfg.Name)
+	}
+	targetURL := c.cfg.URL
+	if c.cfg.Transport == "sse" {
+		targetURL = c.sseEndpoint
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	if err != nil {
+		c.mu.Unlock()
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	c.mu.Lock()
-	sid := c.sessionID
-	c.mu.Unlock()
-	if sid != "" {
-		req.Header.Set("Mcp-Session-Id", sid)
+	if c.sessionID != "" {
+		req.Header.Set("Mcp-Session-Id", c.sessionID)
 	}
 	for k, v := range c.cfg.Headers {
 		req.Header.Set(k, v)
 	}
+	c.mu.Unlock()
 	if c.oauth != nil {
 		if bearer, bErr := c.oauth.GetValidBearer(ctx, c.serverName, c.rawURL, false); bErr == nil && bearer != "" {
 			req.Header.Set("Authorization", "Bearer "+bearer)
@@ -810,7 +826,7 @@ func (c *Client) postHTTP(ctx context.Context, targetURL string, payload []byte)
 }
 
 func (c *Client) postSSEMessage(ctx context.Context, payload []byte) error {
-	resp, err := c.postHTTP(ctx, c.sseEndpoint, payload)
+	resp, err := c.postHTTP(ctx, payload)
 	if err != nil {
 		return err
 	}

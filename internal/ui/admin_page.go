@@ -3396,20 +3396,27 @@ function setSkillSourceFilter(src) {
   renderSkills();
 }
 
+function skillConfigKey(s) {
+  if (!s) return '';
+  if (s.configKey) return String(s.configKey);
+  const name = String(s.name || '');
+  if (s.isPluginSkill && s.plugin && name.indexOf(':') === -1) return String(s.plugin + ':' + name);
+  return name;
+}
+
 function isSkillEffectiveEnabled(s, enabledSet, disabledSet, autoEnable) {
   if (s.overrideMode === 'off') return false;
-  const key = String(s.name || '').toLowerCase();
-  const prefKey = (s.plugin && key.indexOf(':') === -1) ? String(s.plugin + ':' + s.name).toLowerCase() : '';
-  if (disabledSet.has(key) || (prefKey && disabledSet.has(prefKey))) return false;
-  if (enabledSet.has(key) || (prefKey && enabledSet.has(prefKey))) return true;
-  return !!autoEnable && !s.disabled;
+  const cfgKey = skillConfigKey(s).toLowerCase();
+  const dispKey = String(s.name || '').toLowerCase();
+  if ((cfgKey && disabledSet.has(cfgKey)) || (dispKey && disabledSet.has(dispKey))) return false;
+  if ((cfgKey && enabledSet.has(cfgKey)) || (dispKey && enabledSet.has(dispKey))) return true;
+  return autoEnable ? true : false;
 }
 
 function isSkillEffectivePinned(s, pinnedSet) {
-  const key = String(s.name || '').toLowerCase();
-  if (pinnedSet.has(key)) return true;
-  if (s.plugin && key.indexOf(':') === -1 && pinnedSet.has(String(s.plugin + ':' + s.name).toLowerCase())) return true;
-  return !!s.pinned;
+  const cfgKey = skillConfigKey(s).toLowerCase();
+  const dispKey = String(s.name || '').toLowerCase();
+  return Boolean((cfgKey && pinnedSet.has(cfgKey)) || (dispKey && pinnedSet.has(dispKey)));
 }
 
 function computeSkillContextMode(s, isOn, isPin, pluginMode) {
@@ -3523,7 +3530,8 @@ function renderSkills() {
     }
     return true;
   });
-  skillState.filteredNames = rows.map(({ s }) => String(s.name || '')).filter(Boolean);
+  skillState.filteredItems = rows.map(({ s }) => s);
+  skillState.filteredNames = rows.map(({ s }) => skillConfigKey(s)).filter(Boolean);
 
   if (!rows.length) {
     const emptyMsg = (d.slowReady === false && !all.length)
@@ -3584,6 +3592,9 @@ async function rescanSkills() {
     if (res && state.data) {
       state.data.skills = res.skills || [];
       state.data.skillSources = res.sources || [];
+      if (Array.isArray(res.enabledSkills)) state.data.enabledSkills = res.enabledSkills;
+      if (Array.isArray(res.disabledSkills)) state.data.disabledSkills = res.disabledSkills;
+      if (Array.isArray(res.pinnedSkills)) state.data.pinnedSkills = res.pinnedSkills;
       if (res.pluginSkillsMode) state.data.pluginSkillsMode = res.pluginSkillsMode;
       renderSkills();
       toast(t('扫描完成，共发现 {0} 项本机 Skills', (res.skills || []).length));
@@ -3598,7 +3609,9 @@ async function rescanSkills() {
 async function openSkillPreview(idx) {
   const sk = skillState.list[idx];
   if (!sk) return;
+  const cfgKey = skillConfigKey(sk);
   skillState.previewName = sk.name || '';
+  skillState.previewConfigKey = cfgKey;
   skillState.previewPath = sk.path || '';
   document.getElementById('skillPreviewTitle').textContent = sk.name || t('Skill 内容');
   document.getElementById('skillPreviewSource').textContent = sk.source || 'local';
@@ -3606,7 +3619,7 @@ async function openSkillPreview(idx) {
   document.getElementById('skillPreviewBody').textContent = t('正在加载 SKILL.md...');
   document.getElementById('skillPreviewModal').classList.add('open');
   try {
-    const res = await api('/api/ui/admin/skills/read?name=' + encodeURIComponent(sk.name));
+    const res = await api('/api/ui/admin/skills/read?name=' + encodeURIComponent(sk.name) + '&configKey=' + encodeURIComponent(cfgKey));
     if (res) {
       document.getElementById('skillPreviewBody').textContent = res.content || t('(空文件)');
     }
@@ -3620,12 +3633,12 @@ function closeSkillPreviewModal() {
 }
 
 async function openPreviewSkillDir() {
-  if (!skillState.previewName) return;
+  if (!skillState.previewName && !skillState.previewConfigKey) return;
   try {
     await api('/api/ui/admin/skills/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: skillState.previewName })
+      body: JSON.stringify({ name: skillState.previewName || '', configKey: skillState.previewConfigKey || '' })
     });
   } catch (err) { toast(err.message || '打开目录失败', true); }
 }
@@ -3637,7 +3650,7 @@ async function openSkillDirByIdx(idx) {
     await api('/api/ui/admin/skills/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: sk.name })
+      body: JSON.stringify({ name: sk.name || '', configKey: skillConfigKey(sk) })
     });
   } catch (err) { toast(err.message || '打开目录失败', true); }
 }
@@ -3676,24 +3689,25 @@ function scheduleSkillSave(toastMsg) {
 function toggleSkillEnableByIdx(idx) {
   const sk = skillState.list[idx];
   if (!sk || !state.data) return;
-  const name = String(sk.name || '');
-  const key = name.toLowerCase();
-  const prefKey = (sk.plugin && key.indexOf(':') === -1) ? String(sk.plugin + ':' + name).toLowerCase() : '';
+  const cfgName = skillConfigKey(sk);
+  const cfgKey = cfgName.toLowerCase();
+  const dispKey = String(sk.name || '').toLowerCase();
+  const claimedCfgKeys = new Set((state.data.skills || []).map(x => skillConfigKey(x).toLowerCase()).filter(Boolean));
   const autoEnable = !!state.data.permissions?.autoEnableSkills;
   const enMap = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
   const disMap = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
   const wasOn = isSkillEffectiveEnabled(sk, new Set(enMap.keys()), new Set(disMap.keys()), autoEnable);
   const nextOn = !wasOn;
-  enMap.delete(key);
-  disMap.delete(key);
-  if (prefKey) {
-    enMap.delete(prefKey);
-    disMap.delete(prefKey);
+  enMap.delete(cfgKey);
+  disMap.delete(cfgKey);
+  if (dispKey && dispKey !== cfgKey && !claimedCfgKeys.has(dispKey)) {
+    enMap.delete(dispKey);
+    disMap.delete(dispKey);
   }
   if (nextOn) {
-    enMap.set(key, name);
+    enMap.set(cfgKey, cfgName);
   } else if (autoEnable) {
-    disMap.set(key, name);
+    disMap.set(cfgKey, cfgName);
   }
   state.data.enabledSkills = Array.from(enMap.values());
   state.data.disabledSkills = Array.from(disMap.values());
@@ -3705,15 +3719,18 @@ function toggleSkillEnableByIdx(idx) {
 function toggleSkillPinByIdx(idx) {
   const sk = skillState.list[idx];
   if (!sk || !state.data) return;
-  const name = String(sk.name || '');
-  const key = name.toLowerCase();
-  const prefKey = (sk.plugin && key.indexOf(':') === -1) ? String(sk.plugin + ':' + name).toLowerCase() : '';
+  const cfgName = skillConfigKey(sk);
+  const cfgKey = cfgName.toLowerCase();
+  const dispKey = String(sk.name || '').toLowerCase();
+  const claimedCfgKeys = new Set((state.data.skills || []).map(x => skillConfigKey(x).toLowerCase()).filter(Boolean));
   const pinMap = new Map((state.data.pinnedSkills || []).map(x => [String(x).toLowerCase(), x]));
-  const wasPinned = pinMap.has(key) || (prefKey && pinMap.has(prefKey)) || !!sk.pinned;
-  pinMap.delete(key);
-  if (prefKey) pinMap.delete(prefKey);
+  const wasPinned = isSkillEffectivePinned(sk, new Set(pinMap.keys()));
+  pinMap.delete(cfgKey);
+  if (dispKey && dispKey !== cfgKey && !claimedCfgKeys.has(dispKey)) {
+    pinMap.delete(dispKey);
+  }
   if (!wasPinned) {
-    pinMap.set(key, name);
+    pinMap.set(cfgKey, cfgName);
   }
   state.data.pinnedSkills = Array.from(pinMap.values());
   sk.pinned = !wasPinned;
@@ -3723,37 +3740,34 @@ function toggleSkillPinByIdx(idx) {
 
 function batchSetSkills(enable) {
   if (!state.data) return;
-  const names = skillState.filteredNames || [];
-  if (!names.length) { toast('当前列表没有可操作的技能'); return; }
+  const items = skillState.filteredItems || [];
+  if (!items.length) { toast('当前列表没有可操作的技能'); return; }
   const autoEnable = !!state.data.permissions?.autoEnableSkills;
   const enMap = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
   const disMap = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
-  const byKey = new Map((state.data.skills || []).map(s => [String(s.name || '').toLowerCase(), s]));
-  const nameSet = new Set(names.map(n => n.toLowerCase()));
-  names.forEach(n => {
-    const key = n.toLowerCase();
-    const sk = byKey.get(key);
-    const prefKey = (sk && sk.plugin && key.indexOf(':') === -1) ? String(sk.plugin + ':' + sk.name).toLowerCase() : '';
-    if (prefKey) {
-      enMap.delete(prefKey);
-      disMap.delete(prefKey);
+  const claimedCfgKeys = new Set((state.data.skills || []).map(x => skillConfigKey(x).toLowerCase()).filter(Boolean));
+  items.forEach(sk => {
+    const cfgName = skillConfigKey(sk);
+    const cfgKey = cfgName.toLowerCase();
+    const dispKey = String(sk.name || '').toLowerCase();
+    if (!cfgKey) return;
+    if (dispKey && dispKey !== cfgKey && !claimedCfgKeys.has(dispKey)) {
+      enMap.delete(dispKey);
+      disMap.delete(dispKey);
     }
     if (enable) {
-      enMap.set(key, n);
-      disMap.delete(key);
+      enMap.set(cfgKey, cfgName);
+      disMap.delete(cfgKey);
     } else {
-      enMap.delete(key);
-      if (autoEnable) disMap.set(key, n);
+      enMap.delete(cfgKey);
+      if (autoEnable) disMap.set(cfgKey, cfgName);
     }
+    sk.disabled = !enable;
   });
   state.data.enabledSkills = Array.from(enMap.values());
   state.data.disabledSkills = Array.from(disMap.values());
-  (state.data.skills || []).forEach(s => {
-    const k = String(s.name || '').toLowerCase();
-    if (nameSet.has(k)) s.disabled = !enable;
-  });
   renderSkills();
-  scheduleSkillSave(enable ? t('已启用当前列表 {0} 项技能', names.length) : t('已禁用当前列表 {0} 项技能', names.length));
+  scheduleSkillSave(enable ? t('已启用当前列表 {0} 项技能', items.length) : t('已禁用当前列表 {0} 项技能', items.length));
 }
 
 function disableAllSkills() {
@@ -3761,7 +3775,7 @@ function disableAllSkills() {
   const autoEnable = !!state.data.permissions?.autoEnableSkills;
   state.data.enabledSkills = [];
   if (autoEnable) {
-    state.data.disabledSkills = (state.data.skills || []).map(s => String(s.name || '')).filter(Boolean);
+    state.data.disabledSkills = (state.data.skills || []).map(s => skillConfigKey(s)).filter(Boolean);
   } else {
     state.data.disabledSkills = [];
   }

@@ -642,6 +642,8 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 	if m == nil || m.config == nil {
 		return 0
 	}
+	m.syncMu.Lock()
+
 	s := m.config.State()
 	autoSync := s.AutoSyncClaudeMCP
 
@@ -660,12 +662,17 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 	dirtyPersist := false
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		m.syncMu.Unlock()
+		return 0
+	}
 	// Step 1: Prune placeholder servers & stale/legacy marketplace-polluted entries
 	for name, ms := range m.servers {
 		low := strings.ToLower(name)
 		if IsPlaceholderMCPServer(ms.cfg) {
-			if ms.client != nil {
-				toClose = append(toClose, ms.client)
+			if c := ms.detachLocked(); c != nil {
+				toClose = append(toClose, c)
 			}
 			delete(m.servers, name)
 			dirtyPersist = true
@@ -674,8 +681,8 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 		if autoSync {
 			if _, stillActive := activeByLower[low]; !stillActive {
 				if ms.cfg.Source == "claude-sync" {
-					if ms.client != nil {
-						toClose = append(toClose, ms.client)
+					if c := ms.detachLocked(); c != nil {
+						toClose = append(toClose, c)
 					}
 					delete(m.servers, name)
 					dirtyPersist = true
@@ -684,8 +691,8 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 				// Legacy self-healing: entries saved with empty Source by older versions from marketplaces/
 				sig := serverSignature(ms.cfg.Name, ms.cfg.Transport, ms.cfg.URL, ms.cfg.Command)
 				if ms.cfg.Source == "" && inactivePluginSigs[sig] && !hasCustomManualCredentials(ms.cfg) {
-					if ms.client != nil {
-						toClose = append(toClose, ms.client)
+					if c := ms.detachLocked(); c != nil {
+						toClose = append(toClose, c)
 					}
 					delete(m.servers, name)
 					dirtyPersist = true
@@ -718,42 +725,55 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 				continue
 			}
 			if cur.cfg.Source == "claude-sync" {
-				updated := false
-				if sc.RawURL != "" && cur.cfg.RawURL != sc.RawURL {
-					cur.cfg.RawURL = sc.RawURL
-					updated = true
+				nextCfg := sc
+				nextCfg.Name = existName
+				nextCfg.Prefix = cur.cfg.Prefix
+				nextCfg.DisabledTools = append([]string(nil), cur.cfg.DisabledTools...)
+				changed := connectionChanged(cur.cfg, nextCfg)
+				if !changed {
+					// Keep auto-paused 401/403 servers paused until connection config actually changes.
+					if !cur.cfg.Enabled && cur.cfg.AutoPauseHint != "" {
+						continue
+					}
+					if cur.cfg.RawURL != nextCfg.RawURL && nextCfg.RawURL != "" {
+						cur.cfg.RawURL = nextCfg.RawURL
+						dirtyPersist = true
+					}
+					if cur.cfg.Enabled && (cur.client == nil || cur.client.IsClosed()) && cur.attempt == nil && cur.status == "connecting" {
+						toConnect = append(toConnect, existName)
+					}
+					continue
 				}
-				// Strip any legacy ephemeral Authorization header persisted by older builds
-				if len(cur.cfg.Headers) > 0 && len(sc.Headers) == 0 {
-					cur.cfg.Headers = nil
-					updated = true
+				if c := cur.detachLocked(); c != nil {
+					toClose = append(toClose, c)
 				}
-				if cur.cfg.URL != sc.URL && sc.URL != "" {
-					cur.cfg.URL = sc.URL
-					updated = true
+				m.servers[existName] = newManagedServer(nextCfg)
+				if nextCfg.Enabled {
+					toConnect = append(toConnect, existName)
 				}
-				if updated {
-					dirtyPersist = true
-				}
+				dirtyPersist = true
 				continue
 			}
 			// Upgrade legacy empty-source entry that matches active Claude Code config
 			if cur.cfg.Source == "" && !hasCustomManualCredentials(cur.cfg) {
+				sc.Name = existName
 				sc.Prefix = cur.cfg.Prefix
-				sc.DisabledTools = cur.cfg.DisabledTools
-				cur.cfg = sc
-				if !sc.Enabled {
-					if cur.client != nil {
-						toClose = append(toClose, cur.client)
-						cur.client = nil
+				sc.DisabledTools = append([]string(nil), cur.cfg.DisabledTools...)
+				if !sc.Enabled || connectionChanged(cur.cfg, sc) {
+					if c := cur.detachLocked(); c != nil {
+						toClose = append(toClose, c)
 					}
-					cur.status = "disabled"
-					cur.tools = nil
-					cur.lastError = sc.AutoPauseHint
-				} else if cur.client == nil || cur.client.IsClosed() {
-					cur.status = "connecting"
-					cur.lastError = ""
-					toConnect = append(toConnect, existName)
+					m.servers[existName] = newManagedServer(sc)
+					if sc.Enabled {
+						toConnect = append(toConnect, existName)
+					}
+				} else {
+					cur.cfg = sc
+					if (cur.client == nil || cur.client.IsClosed()) && cur.attempt == nil {
+						cur.status = "connecting"
+						cur.lastError = ""
+						toConnect = append(toConnect, existName)
+					}
 				}
 				dirtyPersist = true
 			}
@@ -761,17 +781,9 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 		}
 
 		sc.Prefix = m.ensureUniquePrefixLocked(sc.Prefix, sc.Name)
-		st := "disabled"
-		lastErr := sc.AutoPauseHint
+		m.servers[sc.Name] = newManagedServer(sc)
 		if sc.Enabled {
-			st = "connecting"
-			lastErr = ""
 			toConnect = append(toConnect, sc.Name)
-		}
-		m.servers[sc.Name] = &managedServer{
-			cfg:       sc,
-			status:    st,
-			lastError: lastErr,
 		}
 		existingByLower[low] = sc.Name
 	}
@@ -780,6 +792,7 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 		_ = m.persistLocked()
 	}
 	m.mu.Unlock()
+	m.syncMu.Unlock()
 
 	for _, c := range toClose {
 		c.Close()
@@ -802,32 +815,27 @@ func (m *Manager) CallDirectTool(serverName, toolName string, args map[string]an
 		return core.ToolResult{}, os.ErrNotExist
 	}
 	target := strings.TrimSpace(serverName)
-	m.mu.RLock()
-	var resolvedName string
-	for name, ms := range m.servers {
-		if strings.EqualFold(name, target) || strings.EqualFold(ms.cfg.Prefix, target) {
-			resolvedName = name
-			break
-		}
-	}
-	m.mu.RUnlock()
-	if resolvedName == "" {
-		m.SyncClaudeCodeServers()
+	lookup := func() string {
 		m.mu.RLock()
+		defer m.mu.RUnlock()
 		for name, ms := range m.servers {
 			if strings.EqualFold(name, target) || strings.EqualFold(ms.cfg.Prefix, target) {
-				resolvedName = name
-				break
+				return name
 			}
 		}
-		m.mu.RUnlock()
+		return ""
+	}
+	resolvedName := lookup()
+	if resolvedName == "" {
+		m.SyncClaudeCodeServers()
+		resolvedName = lookup()
 	}
 	if resolvedName == "" {
 		return core.ErrorResult(os.ErrNotExist), os.ErrNotExist
 	}
-	m.mu.RLock()
-	prefix := m.servers[resolvedName].cfg.Prefix
-	m.mu.RUnlock()
-	res, _ := m.CallTool(prefix+"__"+strings.TrimSpace(toolName), args)
+	res, ok := m.callServerTool(resolvedName, strings.TrimSpace(toolName), args)
+	if !ok {
+		return core.ErrorResult(os.ErrNotExist), os.ErrNotExist
+	}
 	return res, nil
 }

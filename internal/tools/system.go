@@ -1050,7 +1050,11 @@ func buildSystemTools(
 						return core.ErrorResult(fmt.Errorf("name is required for action=read"))
 					}
 					for _, sk := range skills {
-						if strings.ToLower(sk.Name) == target {
+						if strings.EqualFold(sk.Name, target) || strings.EqualFold(sk.ConfigKey, target) {
+							// includeDisabled 仅控制目录展示，不授予读取已禁用技能的权限。
+							if sk.Disabled || sk.OverrideMode == "off" {
+								return core.ErrorResult(fmt.Errorf("skill disabled: %s", target))
+							}
 							raw, err := os.ReadFile(sk.Path)
 							if err != nil {
 								return core.ErrorResult(err)

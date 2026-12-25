@@ -2622,5 +2622,224 @@ func TestClaudeEnvFoldsPluginSkillsByDefault(t *testing.T) {
 	}
 }
 
+func TestV042SkillIdentityDisablePinBudgetAndScriptGuard(t *testing.T) {
+	baseTmp := t.TempDir()
+	fakeClaudeHome := filepath.Join(baseTmp, ".claude")
+	wsDir := filepath.Join(baseTmp, "workspace")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+	t.Setenv("USERPROFILE", baseTmp)
+	t.Setenv("HOME", baseTmp)
+	t.Setenv("DOTENV_CONFIG_PATH", "")
+
+	// Global user skill + script outside workspace
+	userFooDir := filepath.Join(fakeClaudeHome, "skills", "foo")
+	_ = os.MkdirAll(filepath.Join(userFooDir, "scripts"), 0o755)
+	_ = os.WriteFile(filepath.Join(userFooDir, "SKILL.md"), []byte("---\nname: foo\ndescription: USER_FOO_DESC\n---\nUSER_FOO_BODY\n"), 0o644)
+	extScriptName := "hello.ps1"
+	extScriptBody := "Write-Output 'EXT_SCRIPT_OK'\n"
+	if runtime.GOOS != "windows" {
+		extScriptName = "hello.sh"
+		extScriptBody = "#!/bin/sh\necho EXT_SCRIPT_OK\n"
+	}
+	_ = os.WriteFile(filepath.Join(userFooDir, "scripts", extScriptName), []byte(extScriptBody), 0o755)
+
+	// Workspace skill + script inside workspace
+	wsSkillDir := filepath.Join(wsDir, ".claude", "skills", "ws-runner")
+	_ = os.MkdirAll(filepath.Join(wsSkillDir, "scripts"), 0o755)
+	_ = os.WriteFile(filepath.Join(wsSkillDir, "SKILL.md"), []byte("---\nname: ws-runner\ndescription: WS_RUNNER_DESC\n---\nWS_RUNNER_BODY\n"), 0o644)
+	wsScriptName := "ok.ps1"
+	wsScriptBody := "Write-Output 'WS_SCRIPT_OK'\n"
+	if runtime.GOOS != "windows" {
+		wsScriptName = "ok.sh"
+		wsScriptBody = "#!/bin/sh\necho WS_SCRIPT_OK\n"
+	}
+	_ = os.WriteFile(filepath.Join(wsSkillDir, "scripts", wsScriptName), []byte(wsScriptBody), 0o755)
+
+	// Global subagent `reviewer`
+	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "agents"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "agents", "reviewer.md"), []byte("---\nname: reviewer\ndescription: USER_REVIEWER_AGENT\n---\nUSER_REVIEWER_BODY\n"), 0o644)
+
+	// Plugin `alpha` with colliding skill `foo`, unique skill `ketchup`, and colliding agent `reviewer`
+	alphaRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "test-market", "alpha", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(alphaRoot, ".claude-plugin"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"alpha","version":"1.0.0","description":"Alpha plugin"}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "foo"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "skills", "foo", "SKILL.md"), []byte("---\nname: foo\ndescription: PLUGIN_ALPHA_FOO_DESC\n---\nPLUGIN_ALPHA_FOO_BODY\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "ketchup"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "skills", "ketchup", "SKILL.md"), []byte("---\nname: ketchup\ndescription: PLUGIN_KETCHUP_DESC\n---\nPLUGIN_KETCHUP_BODY\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "agents"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "agents", "reviewer.md"), []byte("---\nname: reviewer\ndescription: PLUGIN_ALPHA_REVIEWER_AGENT\n---\nPLUGIN_ALPHA_REVIEWER_BODY\n"), 0o644)
+
+	installedJSON, _ := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"alpha@test-market": []map[string]any{{"scope": "user", "installPath": alphaRoot, "version": "1.0.0"}},
+		},
+	})
+	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "plugins"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "plugins", "installed_plugins.json"), installedJSON, 0o644)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(`{"enabledPlugins":{"alpha@test-market":true}}`), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"AUTO_ENABLE_SKILLS":     "1",
+		"ALLOW_SHELL":            "1",
+		"ALLOW_UNSAFE_SHELL":     "1",
+		"PINNED_SKILLS":          "foo",
+		"SECRET_KEY":             "v042-regression-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+	authCtx := core.AuthContext{Kind: "secret-key"}
+	h := srv.Handler()
+
+	// 1. Bug 4: Pinning user `foo` must NOT expand colliding plugin `alpha:foo`
+	envRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, authCtx)
+	if envRes.IsError {
+		t.Fatalf("claude_env failed: %+v", envRes)
+	}
+	envRaw := envRes.Content[0].Text
+	if strings.Contains(envRaw, "PLUGIN_ALPHA_FOO_DESC") {
+		t.Fatalf("Bug 4 regression: pinning bare 'foo' unexpectedly expanded 'alpha:foo':\n%s", envRaw)
+	}
+	if !strings.Contains(envRaw, "USER_FOO_DESC") || !strings.Contains(envRaw, `"alpha:foo"`) {
+		t.Fatalf("expected user 'foo' expanded and 'alpha:foo' folded, got:\n%s", envRaw)
+	}
+
+	// 2. Script workspace boundary under GEMINI_NATIVE_APPROVAL=1
+	extRunBlocked := srv.Registry.CallTool("skill_hub", map[string]any{"action": "run_script", "skill_name": "foo", "script_name": extScriptName}, authCtx)
+	if !extRunBlocked.IsError || !strings.Contains(extRunBlocked.Content[0].Text, "external_sub_mcp") {
+		t.Fatalf("expected skill_hub run_script outside workspace to be rejected, got: %+v", extRunBlocked)
+	}
+	extRunApproved := srv.Registry.CallTool("external_sub_mcp", map[string]any{"action": "run_skill_script", "skill_name": "foo", "script_name": extScriptName}, authCtx)
+	if extRunApproved.IsError || !strings.Contains(extRunApproved.Content[0].Text, "EXT_SCRIPT_OK") {
+		t.Fatalf("expected external_sub_mcp run_skill_script to succeed, got: %+v", extRunApproved)
+	}
+	wsRunOK := srv.Registry.CallTool("skill_hub", map[string]any{"action": "run_script", "skill_name": "ws-runner", "script_name": wsScriptName}, authCtx)
+	if wsRunOK.IsError || !strings.Contains(wsRunOK.Content[0].Text, "WS_SCRIPT_OK") {
+		t.Fatalf("expected in-workspace skill_hub run_script to succeed, got: %+v", wsRunOK)
+	}
+
+	// 3. Bug 1 & Bug 3: Disabling user `foo` and user `agent:reviewer` must block fallback AND local_skills(read)
+	cfg.UpdateState(func(st *core.ConfigState) {
+		st.DisabledSkills = []string{"foo", "agent:reviewer", "alpha:ketchup"}
+	})
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "foo"}, authCtx); !res.IsError {
+		t.Fatalf("Bug 1 regression: disabled user skill 'foo' unexpectedly loaded: %+v", res)
+	}
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "alpha:foo"}, authCtx); res.IsError || !strings.Contains(res.Content[0].Text, "PLUGIN_ALPHA_FOO_BODY") {
+		t.Fatalf("expected explicit 'alpha:foo' to remain loadable when user 'foo' is disabled, got: %+v", res)
+	}
+	if res := srv.Registry.CallTool("local_skills", map[string]any{"action": "read", "name": "foo", "includeDisabled": true}, authCtx); !res.IsError {
+		t.Fatalf("Bug 3 regression: local_skills(read) returned body for disabled skill 'foo': %+v", res)
+	}
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load_agent", "skill_name": "reviewer"}, authCtx); !res.IsError {
+		t.Fatalf("Bug 3 regression: disabled user agent 'reviewer' unexpectedly loaded (or fell back to plugin): %+v", res)
+	}
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "agent:reviewer"}, authCtx); !res.IsError {
+		t.Fatalf("Bug 3 regression: skill_hub(load) returned disabled agent 'agent:reviewer': %+v", res)
+	}
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load_agent", "skill_name": "alpha:reviewer"}, authCtx); res.IsError || !strings.Contains(res.Content[0].Text, "PLUGIN_ALPHA_REVIEWER_BODY") {
+		t.Fatalf("expected enabled plugin agent 'alpha:reviewer' to load when user 'agent:reviewer' is disabled, got: %+v", res)
+	}
+
+	// 4. Bug 2: Plugin `ketchup` was disabled via stable ConfigKey `alpha:ketchup`; adding a same-name user skill `ketchup` must keep `alpha:ketchup` disabled and enable user `ketchup`
+	userKetchupDir := filepath.Join(fakeClaudeHome, "skills", "ketchup")
+	_ = os.MkdirAll(userKetchupDir, 0o755)
+	_ = os.WriteFile(filepath.Join(userKetchupDir, "SKILL.md"), []byte("---\nname: ketchup\ndescription: USER_NEW_KETCHUP_DESC\n---\nUSER_NEW_KETCHUP_BODY\n"), 0o644)
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "ketchup"}, authCtx); res.IsError || !strings.Contains(res.Content[0].Text, "USER_NEW_KETCHUP_BODY") {
+		t.Fatalf("Bug 2 regression: newly added user skill 'ketchup' should be enabled, got: %+v", res)
+	}
+	if res := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "alpha:ketchup"}, authCtx); !res.IsError {
+		t.Fatalf("Bug 2 regression: disabled plugin 'alpha:ketchup' unexpectedly re-enabled after adding user 'ketchup': %+v", res)
+	}
+
+	// 5. Admin skills persist failure must return HTTP 500 and roll back in-memory ConfigState
+	prevEnv := cfg.State().EnvFilePath
+	prevDisabled := append([]string(nil), cfg.State().DisabledSkills...)
+	blockingDir := filepath.Join(baseTmp, "env-is-dir")
+	_ = os.MkdirAll(blockingDir, 0o755)
+	cfg.UpdateState(func(st *core.ConfigState) { st.EnvFilePath = blockingDir })
+	failReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", bytes.NewReader([]byte(`{"disabledSkills":["ws-runner"]}`)))
+	failReq.Header.Set("Content-Type", "application/json")
+	failReq.Header.Set("X-Secret-Key", "v042-regression-secret")
+	failRec := httptest.NewRecorder()
+	h.ServeHTTP(failRec, failReq)
+	if failRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected HTTP 500 when .env persist fails, got %d body=%s", failRec.Code, failRec.Body.String())
+	}
+	if strings.Join(cfg.State().DisabledSkills, ",") != strings.Join(prevDisabled, ",") {
+		t.Fatalf("expected in-memory DisabledSkills to roll back on persist error: got %v want %v", cfg.State().DisabledSkills, prevDisabled)
+	}
+	cfg.UpdateState(func(st *core.ConfigState) { st.EnvFilePath = prevEnv })
+
+	// 6. Bug 8: >56 KB protected user skills paginate losslessly within 56,000-byte chunks
+	longDesc := strings.Repeat("用于学术检索与工程代码验证的中文详细触发条件说明。", 28)
+	for i := 0; i < 125; i++ {
+		d := filepath.Join(fakeClaudeHome, "skills", fmt.Sprintf("user-bulk-%03d", i))
+		_ = os.MkdirAll(d, 0o755)
+		content := fmt.Sprintf("---\nname: user-bulk-%03d\ndescription: %s #%03d\n---\n# Body %03d\n", i, longDesc, i, i)
+		_ = os.WriteFile(filepath.Join(d, "SKILL.md"), []byte(content), 0o644)
+	}
+	var assembled strings.Builder
+	cursor := ""
+	pages := 0
+	for {
+		callArgs := map[string]any{"syncMcp": false, "includePrompts": false}
+		if cursor != "" {
+			callArgs["cursor"] = cursor
+		}
+		pageRes := srv.Registry.CallTool("claude_env", callArgs, authCtx)
+		if pageRes.IsError {
+			t.Fatalf("paginated claude_env failed on page %d (cursor=%q): %+v", pages, cursor, pageRes)
+		}
+		rawPage := pageRes.Content[0].Text
+		if len(rawPage) > 56000 {
+			t.Fatalf("Bug 8 regression: paginated claude_env page %d exceeded 56,000 bytes: got %d", pages, len(rawPage))
+		}
+		var page struct {
+			Paginated      bool   `json:"paginated"`
+			BudgetExceeded bool   `json:"budgetExceeded"`
+			TotalBytes     int    `json:"totalBytes"`
+			HasMore        bool   `json:"hasMore"`
+			NextCursor     string `json:"nextCursor"`
+			Chunk          string `json:"chunk"`
+		}
+		if err := json.Unmarshal([]byte(rawPage), &page); err != nil {
+			t.Fatalf("invalid page JSON: %v", err)
+		}
+		if !page.Paginated || !page.BudgetExceeded {
+			t.Fatalf("expected paginated=true & budgetExceeded=true for 125 bulky user skills, got %+v", page)
+		}
+		assembled.WriteString(page.Chunk)
+		pages++
+		if !page.HasMore {
+			break
+		}
+		if page.NextCursor == "" || pages > 20 {
+			t.Fatalf("unexpected pagination termination: pages=%d nextCursor=%q", pages, page.NextCursor)
+		}
+		cursor = page.NextCursor
+	}
+	if pages < 2 {
+		t.Fatalf("expected multi-page response for 125 bulky user skills, got %d page(s)", pages)
+	}
+	var fullEnv struct {
+		OK          bool                    `json:"ok"`
+		SkillsCount int                     `json:"skillsCount"`
+		Skills      []core.ClaudeSkillEntry `json:"skills"`
+	}
+	if err := json.Unmarshal([]byte(assembled.String()), &fullEnv); err != nil {
+		t.Fatalf("concatenated chunks did not reconstruct valid JSON: %v", err)
+	}
+	if !fullEnv.OK || fullEnv.SkillsCount < 125 || len(fullEnv.Skills) != fullEnv.SkillsCount {
+		t.Fatalf("reconstructed claude_env lost skills: ok=%v skillsCount=%d len=%d", fullEnv.OK, fullEnv.SkillsCount, len(fullEnv.Skills))
+	}
+}
+
+
 
 
