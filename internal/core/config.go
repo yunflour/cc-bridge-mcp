@@ -21,7 +21,7 @@ import (
 )
 
 // Version is the cc-bridge-mcp release version.
-const Version = "0.4.0"
+const Version = "0.4.1"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
@@ -271,6 +271,7 @@ type ConfigState struct {
 	EnabledSkills           []string
 	DisabledSkills          []string
 	PinnedSkills            []string
+	PluginSkillsMode        string
 	DisabledSessionEngines  []string
 	Host                    string
 	McpPath                 string
@@ -969,7 +970,8 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			PrimarySkillDir:         ExpandHome(merged["PRIMARY_SKILL_DIR"]),
 			EnabledSkills:           parseCSV(merged["ENABLED_SKILLS"], false, 0),
 			DisabledSkills:          parseCSV(merged["DISABLED_SKILLS"], false, 0),
-			PinnedSkills:            parseCSV(merged["PINNED_SKILLS"], false, 10),
+			PinnedSkills:            parseCSV(merged["PINNED_SKILLS"], false, 0),
+			PluginSkillsMode:        NormalizePluginSkillsMode(merged["PLUGIN_SKILLS_MODE"]),
 			DisabledSessionEngines:  parseCSV(merged["DISABLED_SESSION_ENGINES"], true, 0),
 			Host:                    host,
 			McpPath:                 mcpPath,
@@ -1037,6 +1039,18 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 		rc.lastEnvSize = st.Size()
 	}
 	return rc
+}
+
+// NormalizePluginSkillsMode normalizes PLUGIN_SKILLS_MODE ("deferred" default, "summary", or "full").
+func NormalizePluginSkillsMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "summary":
+		return "summary"
+	case "full":
+		return "full"
+	default:
+		return "deferred"
+	}
 }
 
 // State returns a snapshot copy of the current ConfigState.
@@ -1205,7 +1219,8 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.PrimarySkillDir = ExpandHome(pickVal("PRIMARY_SKILL_DIR"))
 	rc.state.EnabledSkills = parseCSV(pickVal("ENABLED_SKILLS"), false, 0)
 	rc.state.DisabledSkills = parseCSV(pickVal("DISABLED_SKILLS"), false, 0)
-	rc.state.PinnedSkills = parseCSV(pickVal("PINNED_SKILLS"), false, 10)
+	rc.state.PinnedSkills = parseCSV(pickVal("PINNED_SKILLS"), false, 0)
+	rc.state.PluginSkillsMode = NormalizePluginSkillsMode(pickVal("PLUGIN_SKILLS_MODE"))
 	rc.state.DisabledSessionEngines = parseCSV(pickVal("DISABLED_SESSION_ENGINES"), true, 0)
 	if sk := strings.TrimSpace(pickVal("SECRET_KEY")); sk != "" {
 		rc.state.SecretKey = sk
@@ -1754,6 +1769,12 @@ func (rc *RuntimeConfig) PersistToEnv() error {
 		existing["PINNED_SKILLS"] = strings.Join(s.PinnedSkills, ",")
 	} else {
 		delete(existing, "PINNED_SKILLS")
+	}
+	pluginMode := NormalizePluginSkillsMode(s.PluginSkillsMode)
+	if pluginMode != "deferred" {
+		existing["PLUGIN_SKILLS_MODE"] = pluginMode
+	} else if _, has := existing["PLUGIN_SKILLS_MODE"]; has {
+		existing["PLUGIN_SKILLS_MODE"] = "deferred"
 	}
 	if s.CustomIconPath != "" {
 		existing["LOCAL_MCP_CUSTOM_ICON"] = s.CustomIconPath

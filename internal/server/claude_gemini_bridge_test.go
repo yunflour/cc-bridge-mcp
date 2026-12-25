@@ -845,10 +845,15 @@ func TestClaudeCodeNativeParityOmpCommandsAgentsAndRules(t *testing.T) {
 		"omp:write",
 		"omp:conductor",
 		`"Read"`,
+		`"deferredPluginSkills"`,
+		`"bulk-skill-0"`,
 	} {
 		if !strings.Contains(envText, must) {
 			t.Fatalf("claude_env missing expected native parity content %q (len=%d)", must, len(envText))
 		}
+	}
+	if strings.Contains(envText, "verbose plugin routing metadata filler text") {
+		t.Fatalf("claude_env should fold bulk plugin skill descriptions into deferredPluginSkills by default")
 	}
 	if strings.Contains(envText, "DO_NOT_INJECT_AGENT_PROMPT_BODY_INTO_CLAUDE_ENV") {
 		t.Fatalf("claude_env must not inject subagent prompt body into initial context!")
@@ -2248,6 +2253,372 @@ func TestPlanModeHardGateWhitelistAutoUnlockAndAdminConfig(t *testing.T) {
 		if !strings.Contains(adminHTML, must) {
 			t.Fatalf("expected admin HTML to contain %q", must)
 		}
+	}
+}
+
+func TestClaudeEnvFoldsPluginSkillsByDefault(t *testing.T) {
+	baseTmp := t.TempDir()
+	fakeClaudeHome := filepath.Join(baseTmp, ".claude")
+	wsDir := filepath.Join(baseTmp, "workspace")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+	t.Setenv("USERPROFILE", baseTmp)
+	t.Setenv("HOME", baseTmp)
+
+	// 1. Global custom skills (normal, skillOverrides="name-only", skillOverrides="off")
+	globalSkillDir := filepath.Join(fakeClaudeHome, "skills", "my-global-skill")
+	_ = os.MkdirAll(globalSkillDir, 0o755)
+	_ = os.WriteFile(filepath.Join(globalSkillDir, "SKILL.md"), []byte("---\nname: my-global-skill\ndescription: GLOBAL_CUSTOM_SKILL_FULL_DESC_OK\n---\n# Global Body\n"), 0o644)
+
+	legacyDir := filepath.Join(fakeClaudeHome, "skills", "legacy-note")
+	_ = os.MkdirAll(legacyDir, 0o755)
+	_ = os.WriteFile(filepath.Join(legacyDir, "SKILL.md"), []byte("---\nname: legacy-note\ndescription: LEGACY_NOTE_DESC_OVERRIDDEN_NAME_ONLY\n---\n# Legacy Note\n"), 0o644)
+
+	blockedDir := filepath.Join(fakeClaudeHome, "skills", "blocked-skill")
+	_ = os.MkdirAll(blockedDir, 0o755)
+	_ = os.WriteFile(filepath.Join(blockedDir, "SKILL.md"), []byte("---\nname: blocked-skill\ndescription: BLOCKED_SKILL_DESC_OVERRIDDEN_OFF\n---\n# Blocked\n"), 0o644)
+
+	// 2. Active plugin `alpha` with overlapping manifest `skills` dir (./skills/alpha-direct + extra-skills to verify zero double-counting),
+	//    direct skill, 2-level nested skill, pinned skill, manual-only skill (disable-model-invocation: true), colliding skill, and slash command
+	alphaRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "test-market", "alpha", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(alphaRoot, ".claude-plugin"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"alpha","version":"1.0.0","description":"Alpha test plugin","skills":["./skills/alpha-direct/","extra-skills"]}`), 0o644)
+
+	directDir := filepath.Join(alphaRoot, "skills", "alpha-direct")
+	_ = os.MkdirAll(directDir, 0o755)
+	_ = os.WriteFile(filepath.Join(directDir, "SKILL.md"), []byte("---\nname: alpha-direct\ndescription: |-\n  ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD\n  ALPHA_DIRECT_SECOND_LINE_DETAIL\n---\n# Alpha Direct Body\nALPHA_DIRECT_BODY_CONTENT_OK\n"), 0o644)
+
+	nestedDir := filepath.Join(alphaRoot, "skills", "group", "alpha-nested")
+	_ = os.MkdirAll(nestedDir, 0o755)
+	_ = os.WriteFile(filepath.Join(nestedDir, "SKILL.md"), []byte("---\nname: alpha-nested\ndescription: |-\n  ALPHA_NESTED_PLUGIN_SKILL_DESC_SHOULD_FOLD\n  ALPHA_NESTED_SECOND_LINE_DETAIL\n---\n# Alpha Nested Body\n"), 0o644)
+
+	ketchupDir := filepath.Join(alphaRoot, "extra-skills", "ketchup")
+	_ = os.MkdirAll(ketchupDir, 0o755)
+	_ = os.WriteFile(filepath.Join(ketchupDir, "SKILL.md"), []byte("---\nname: ketchup\ndescription: Compact team summary helper\nwhen_to_use: Catch up on missed Slack and Git activity digest\n---\n# Ketchup Body\nKETCHUP_BODY_OK\n"), 0o644)
+
+	pinnedDir := filepath.Join(alphaRoot, "skills", "alpha-pinned")
+	_ = os.MkdirAll(pinnedDir, 0o755)
+	_ = os.WriteFile(filepath.Join(pinnedDir, "SKILL.md"), []byte("---\nname: alpha-pinned\ndescription: ALPHA_PINNED_PLUGIN_SKILL_DESC_VISIBLE\n---\n# Alpha Pinned Body\n"), 0o644)
+
+	manualDir := filepath.Join(alphaRoot, "skills", "manual-deploy")
+	_ = os.MkdirAll(manualDir, 0o755)
+	_ = os.WriteFile(filepath.Join(manualDir, "SKILL.md"), []byte("---\nname: manual-deploy\ndescription: MANUAL_DEPLOY_ONLY_DESC\ndisable-model-invocation: true\n---\n# Manual Deploy\nMANUAL_DEPLOY_BODY_OK\n"), 0o644)
+
+	collideDir := filepath.Join(alphaRoot, "skills", "my-global-skill")
+	_ = os.MkdirAll(collideDir, 0o755)
+	_ = os.WriteFile(filepath.Join(collideDir, "SKILL.md"), []byte("---\nname: my-global-skill\ndescription: ALPHA_COLLIDING_SKILL_DESC\n---\n# Colliding Plugin Skill\n"), 0o644)
+
+	cmdDir := filepath.Join(alphaRoot, "commands")
+	_ = os.MkdirAll(cmdDir, 0o755)
+	_ = os.WriteFile(filepath.Join(cmdDir, "quick.md"), []byte("---\ndescription: ALPHA_COMMAND_DESC_VISIBLE\n---\n# Alpha Quick Command\n"), 0o644)
+
+	// 3. Active plugin `beta` with a single plugin-root SKILL.md (no skills/ folder)
+	betaRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "test-market", "beta", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(betaRoot, ".claude-plugin"), 0o755)
+	_ = os.WriteFile(filepath.Join(betaRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"beta","version":"1.0.0","description":"Beta root-skill plugin"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(betaRoot, "SKILL.md"), []byte("---\ndescription: BETA_ROOT_SKILL_DESC_SHOULD_FOLD\n---\n# Beta Root Body\nBETA_ROOT_BODY_OK\n"), 0o644)
+
+	// 4. Non-strict marketplace bundle plugin `docpack@doc-market` (ONLY .claude-plugin/marketplace.json, no plugin.json!)
+	//    Only `./skills/docx` is declared for `docpack`; `./skills/uninstalled-extra` in the same repo must NOT leak.
+	docpackRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "doc-market", "docpack", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(docpackRoot, ".claude-plugin"), 0o755)
+	_ = os.WriteFile(filepath.Join(docpackRoot, ".claude-plugin", "marketplace.json"), []byte(`{
+		"name": "doc-market",
+		"metadata": {"version": "1.0.0"},
+		"plugins": [
+			{"name": "docpack", "description": "Marketplace sub-plugin bundle", "source": "./", "strict": false, "skills": ["./skills/docx"]},
+			{"name": "other-uninstalled", "source": "./", "strict": false, "skills": ["./skills/uninstalled-extra"]},
+			{"name": "remote-sibling", "source": {"source": "github", "repo": "anthropics/skills"}}
+		]
+	}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(docpackRoot, "skills", "docx"), 0o755)
+	_ = os.WriteFile(filepath.Join(docpackRoot, "skills", "docx", "SKILL.md"), []byte("---\nname: docx\ndescription: DOCPACK_DOCX_DESC_SHOULD_FOLD\n---\n# DOCX\nDOCX_BODY_OK\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(docpackRoot, "skills", "uninstalled-extra"), 0o755)
+	_ = os.WriteFile(filepath.Join(docpackRoot, "skills", "uninstalled-extra", "SKILL.md"), []byte("---\nname: uninstalled-extra\ndescription: SHOULD_NEVER_LOAD_UNINSTALLED_SUBPLUGIN\n---\n# Extra\n"), 0o644)
+
+	installedJSON, _ := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"alpha@test-market": []map[string]any{{"scope": "user", "installPath": alphaRoot, "version": "1.0.0"}},
+			"beta@test-market":  []map[string]any{{"scope": "user", "installPath": betaRoot, "version": "1.0.0"}},
+			"docpack@doc-market": []map[string]any{{"scope": "user", "installPath": docpackRoot, "version": "1.0.0"}},
+		},
+	})
+	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "plugins"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "plugins", "installed_plugins.json"), installedJSON, 0o644)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(`{
+		"enabledPlugins": {"alpha@test-market": true, "beta@test-market": true, "docpack@doc-market": true},
+		"skillOverrides": {"legacy-note": "name-only", "blocked-skill": "off", "docx": "off"}
+	}`), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS":    wsDir,
+		"GEMINI_NATIVE_APPROVAL": "1",
+		"AUTO_ENABLE_SKILLS":     "1",
+		"PINNED_SKILLS":          "alpha-pinned",
+		"SECRET_KEY":             "fold-default-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+	authCtx := core.AuthContext{Kind: "secret-key"}
+
+	// Case 1: Default claude_env folds unpinned plugin skills grouped by plugin even when payload is tiny (< 15 KB)
+	defRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, authCtx)
+	if defRes.IsError {
+		t.Fatalf("default claude_env failed: %+v", defRes)
+	}
+	defRaw := defRes.Content[0].Text
+	if len(defRaw) >= 15000 {
+		t.Fatalf("expected small payload well below 56 KB guard, got %d bytes", len(defRaw))
+	}
+	var defParsed struct {
+		PluginSkillsMode          string                     `json:"pluginSkillsMode"`
+		Plugins                   []core.ClaudePluginSummary `json:"plugins"`
+		SkillsCount               int                        `json:"skillsCount"`
+		Skills                    []core.ClaudeSkillEntry    `json:"skills"`
+		DeferredPluginSkillsCount int                        `json:"deferredPluginSkillsCount"`
+		DeferredPluginSkills      map[string][]string        `json:"deferredPluginSkills"`
+		DeferredSkillsCount       int                        `json:"deferredSkillsCount"`
+		DeferredSkills            []string                   `json:"deferredSkills"`
+		ManualOnlySkillsCount     int                        `json:"manualOnlySkillsCount"`
+	}
+	if err := json.Unmarshal([]byte(defRaw), &defParsed); err != nil {
+		t.Fatalf("failed to parse default claude_env JSON: %v\n%s", err, defRaw)
+	}
+	if defParsed.PluginSkillsMode != "deferred" {
+		t.Fatalf("expected default pluginSkillsMode='deferred', got %q", defParsed.PluginSkillsMode)
+	}
+	// Verify exact deduplicated plugin SkillsCount (alpha: 6 unique skills + 1 command = 7, NOT 8; docpack: 1, NOT 2)
+	plugCounts := map[string]int{}
+	for _, p := range defParsed.Plugins {
+		plugCounts[p.Name] = p.SkillsCount
+	}
+	if plugCounts["alpha"] != 7 || plugCounts["beta"] != 1 || plugCounts["docpack"] != 1 {
+		t.Fatalf("unexpected deduplicated plugin SkillsCount: alpha=%d (want 7), beta=%d (want 1), docpack=%d (want 1)",
+			plugCounts["alpha"], plugCounts["beta"], plugCounts["docpack"])
+	}
+	if defParsed.SkillsCount != len(defParsed.Skills) {
+		t.Fatalf("expected skillsCount (%d) == len(skills) (%d)", defParsed.SkillsCount, len(defParsed.Skills))
+	}
+	if defParsed.DeferredPluginSkillsCount != 6 {
+		t.Fatalf("expected 6 deferred plugin skills (4 alpha + 1 beta + 1 docpack), got count=%d map=%v", defParsed.DeferredPluginSkillsCount, defParsed.DeferredPluginSkills)
+	}
+	alphaDeferred := map[string]bool{}
+	for _, n := range defParsed.DeferredPluginSkills["alpha"] {
+		alphaDeferred[n] = true
+	}
+	for _, want := range []string{"alpha-direct", "alpha-nested", "alpha:my-global-skill", "ketchup"} {
+		if !alphaDeferred[want] {
+			t.Fatalf("expected deferredPluginSkills['alpha'] to contain %q, got %v", want, defParsed.DeferredPluginSkills["alpha"])
+		}
+	}
+	if len(defParsed.DeferredPluginSkills["beta"]) != 1 || defParsed.DeferredPluginSkills["beta"][0] != "beta" {
+		t.Fatalf("expected deferredPluginSkills['beta']=['beta'], got %v", defParsed.DeferredPluginSkills["beta"])
+	}
+	if len(defParsed.DeferredPluginSkills["docpack"]) != 1 || defParsed.DeferredPluginSkills["docpack"][0] != "docx" {
+		t.Fatalf("expected deferredPluginSkills['docpack']=['docx'], got %v", defParsed.DeferredPluginSkills["docpack"])
+	}
+	if defParsed.DeferredSkillsCount != 1 || len(defParsed.DeferredSkills) != 1 || defParsed.DeferredSkills[0] != "legacy-note" {
+		t.Fatalf("expected deferredSkillsCount=1 and deferredSkills=['legacy-note'], got count=%d list=%v", defParsed.DeferredSkillsCount, defParsed.DeferredSkills)
+	}
+	if defParsed.ManualOnlySkillsCount != 1 {
+		t.Fatalf("expected manualOnlySkillsCount=1 for disable-model-invocation skill, got %d", defParsed.ManualOnlySkillsCount)
+	}
+	for _, forbidden := range []string{
+		"ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD",
+		"ALPHA_NESTED_PLUGIN_SKILL_DESC_SHOULD_FOLD",
+		"BETA_ROOT_SKILL_DESC_SHOULD_FOLD",
+		"DOCPACK_DOCX_DESC_SHOULD_FOLD",
+		"uninstalled-extra",
+		"SHOULD_NEVER_LOAD_UNINSTALLED_SUBPLUGIN",
+		"LEGACY_NOTE_DESC_OVERRIDDEN_NAME_ONLY",
+		"MANUAL_DEPLOY_ONLY_DESC",
+		"manual-deploy",
+		"blocked-skill",
+		"BLOCKED_SKILL_DESC_OVERRIDDEN_OFF",
+	} {
+		if strings.Contains(defRaw, forbidden) {
+			t.Fatalf("default claude_env must omit %q, got:\n%s", forbidden, defRaw)
+		}
+	}
+	for _, must := range []string{"GLOBAL_CUSTOM_SKILL_FULL_DESC_OK", "ALPHA_PINNED_PLUGIN_SKILL_DESC_VISIBLE", "alpha:quick", "ALPHA_COMMAND_DESC_VISIBLE"} {
+		if !strings.Contains(defRaw, must) {
+			t.Fatalf("default claude_env missing expected non-folded entry %q, got:\n%s", must, defRaw)
+		}
+	}
+
+	// Case 2: pluginSkillsMode="summary" expands 1-line summary (including when_to_use) and omits deferredPluginSkills
+	sumRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false, "pluginSkillsMode": "summary"}, authCtx)
+	if sumRes.IsError {
+		t.Fatalf("summary claude_env failed: %+v", sumRes)
+	}
+	sumRaw := sumRes.Content[0].Text
+	if strings.Contains(sumRaw, `"deferredPluginSkills"`) {
+		t.Fatalf("expected summary mode under budget to omit deferredPluginSkills, got:\n%s", sumRaw)
+	}
+	if !strings.Contains(sumRaw, "ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD") || strings.Contains(sumRaw, "ALPHA_DIRECT_SECOND_LINE_DETAIL") {
+		t.Fatalf("expected summary mode to include 1-line summary and strip line 2+, got:\n%s", sumRaw)
+	}
+	if !strings.Contains(sumRaw, "Catch up on missed Slack and Git activity digest") {
+		t.Fatalf("expected summary mode to include when_to_use for ketchup, got:\n%s", sumRaw)
+	}
+
+	// Case 3: pluginSkillsMode="full" includes full multi-line plugin skill descriptions and disambiguated colliding skill
+	fullRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false, "pluginSkillsMode": "full"}, authCtx)
+	if fullRes.IsError {
+		t.Fatalf("full claude_env failed: %+v", fullRes)
+	}
+	fullRaw := fullRes.Content[0].Text
+	for _, must := range []string{
+		"ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD",
+		"ALPHA_DIRECT_SECOND_LINE_DETAIL",
+		"ALPHA_NESTED_PLUGIN_SKILL_DESC_SHOULD_FOLD",
+		"ALPHA_NESTED_SECOND_LINE_DETAIL",
+		"BETA_ROOT_SKILL_DESC_SHOULD_FOLD",
+		"ALPHA_COLLIDING_SKILL_DESC",
+		"Catch up on missed Slack and Git activity digest",
+	} {
+		if !strings.Contains(fullRaw, must) {
+			t.Fatalf("expected full mode to include %q, got:\n%s", must, fullRaw)
+		}
+	}
+
+	// Case 4: skill_hub search (SkillSearch parity), <plugin>:<skill> load, manual-only load, and Plan Mode read whitelist
+	searchRes := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "Slack digest"}, authCtx)
+	if searchRes.IsError || !strings.Contains(searchRes.Content[0].Text, `"ketchup"`) {
+		t.Fatalf("expected skill_hub search 'Slack digest' to find folded plugin skill 'ketchup', got %+v", searchRes)
+	}
+	manualSearch := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "manual-deploy"}, authCtx)
+	if manualSearch.IsError || strings.Contains(manualSearch.Content[0].Text, `"manual-deploy"`) {
+		t.Fatalf("expected skill_hub search to hide disable-model-invocation skill by default, got %+v", manualSearch)
+	}
+	manualLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "manual-deploy"}, authCtx)
+	if manualLoad.IsError || !strings.Contains(manualLoad.Content[0].Text, "MANUAL_DEPLOY_BODY_OK") {
+		t.Fatalf("expected explicit skill_hub load of manual-deploy to succeed, got %+v", manualLoad)
+	}
+	nsLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "alpha:alpha-direct"}, authCtx)
+	if nsLoad.IsError || !strings.Contains(nsLoad.Content[0].Text, "ALPHA_DIRECT_BODY_CONTENT_OK") {
+		t.Fatalf("expected skill_hub load 'alpha:alpha-direct' to resolve plugin namespace, got %+v", nsLoad)
+	}
+	betaLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "beta"}, authCtx)
+	if betaLoad.IsError || !strings.Contains(betaLoad.Content[0].Text, "BETA_ROOT_BODY_OK") {
+		t.Fatalf("expected skill_hub load 'beta' root skill to succeed, got %+v", betaLoad)
+	}
+	// Collision-load parity: bare name loads user's global skill; plugin-prefixed name loads colliding plugin skill
+	globalLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "my-global-skill"}, authCtx)
+	if globalLoad.IsError || !strings.Contains(globalLoad.Content[0].Text, "# Global Body") || strings.Contains(globalLoad.Content[0].Text, "# Colliding Plugin Skill") {
+		t.Fatalf("expected bare skill_hub load 'my-global-skill' to resolve user's global skill, got %+v", globalLoad)
+	}
+	collideLoad := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "alpha:my-global-skill"}, authCtx)
+	if collideLoad.IsError || !strings.Contains(collideLoad.Content[0].Text, "# Colliding Plugin Skill") {
+		t.Fatalf("expected prefixed skill_hub load 'alpha:my-global-skill' to resolve colliding plugin skill, got %+v", collideLoad)
+	}
+	// Sibling-tool leak guards: instructions, computer_status, and local_skills respect manual-only & folded boundaries
+	if instr := srv.Registry.GetInstructions(); strings.Contains(instr, "manual-deploy") {
+		t.Fatalf("expected GetInstructions to omit manual-only skill 'manual-deploy', got:\n%s", instr)
+	}
+	csRes := srv.Registry.CallTool("computer_status", map[string]any{"includeSkillDetails": true}, authCtx)
+	if csRes.IsError {
+		t.Fatalf("computer_status(includeSkillDetails=true) failed: %+v", csRes)
+	}
+	csRaw := csRes.Content[0].Text
+	if strings.Contains(csRaw, "manual-deploy") || strings.Contains(csRaw, "ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD") {
+		t.Fatalf("expected computer_status to omit manual-only skills and folded plugin skill descriptions, got:\n%s", csRaw)
+	}
+	if !strings.Contains(csRaw, "GLOBAL_CUSTOM_SKILL_FULL_DESC_OK") {
+		t.Fatalf("expected computer_status to retain expanded global skill description, got:\n%s", csRaw)
+	}
+	lsUnfiltered := srv.Registry.CallTool("local_skills", map[string]any{"action": "list"}, authCtx)
+	if lsUnfiltered.IsError {
+		t.Fatalf("local_skills(action=list) failed: %+v", lsUnfiltered)
+	}
+	lsRaw := lsUnfiltered.Content[0].Text
+	if strings.Contains(lsRaw, "manual-deploy") || strings.Contains(lsRaw, "ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD") {
+		t.Fatalf("expected unfiltered local_skills to omit manual-only skills and folded plugin skill descriptions, got:\n%s", lsRaw)
+	}
+	if !strings.Contains(lsRaw, "GLOBAL_CUSTOM_SKILL_FULL_DESC_OK") {
+		t.Fatalf("expected unfiltered local_skills to retain expanded global skill description, got:\n%s", lsRaw)
+	}
+	lsQuery := srv.Registry.CallTool("local_skills", map[string]any{"action": "list", "query": "Slack digest"}, authCtx)
+	if lsQuery.IsError || !strings.Contains(lsQuery.Content[0].Text, `"ketchup"`) {
+		t.Fatalf("expected local_skills query='Slack digest' to match folded plugin skill 'ketchup', got %+v", lsQuery)
+	}
+	// Plan Mode hard gate must permit skill_hub(action="search") under skill_hub:read
+	cfg.UpdateState(func(cs *core.ConfigState) { cs.PlanModeGate = true })
+	planSearch := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "Slack digest"}, core.AuthContext{Kind: "secret-key", CallerID: "plan-search-check"})
+	cfg.UpdateState(func(cs *core.ConfigState) { cs.PlanModeGate = false })
+	if planSearch.IsError || !strings.Contains(planSearch.Content[0].Text, `"ketchup"`) {
+		t.Fatalf("expected Plan Mode whitelist (skill_hub:read) to allow skill_hub action='search', got %+v", planSearch)
+	}
+
+	// Case 5: Admin HTML & POST /api/ui/admin/skills persists PLUGIN_SKILLS_MODE to .env and updates default claude_env + ContextMode
+	adminHTML := ui.RenderAdminConsoleHTML("test-node", core.Version, "zh-CN", "zh-CN")
+	for _, must := range []string{`id="pluginSkillsModeSelect"`, `id="skillTabFolded"`, `setPluginSkillsMode`} {
+		if !strings.Contains(adminHTML, must) {
+			t.Fatalf("expected rendered /admin HTML to contain %q", must)
+		}
+	}
+	h := srv.Handler()
+	reqBody := []byte(`{"pluginSkillsMode":"summary"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", bytes.NewReader(reqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Secret-Key", "fold-default-secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"pluginSkillsMode":"summary"`) {
+		t.Fatalf("expected POST /api/ui/admin/skills to update pluginSkillsMode='summary', status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	envRaw, _ := os.ReadFile(filepath.Join(wsDir, ".env"))
+	if !strings.Contains(string(envRaw), "PLUGIN_SKILLS_MODE=summary") {
+		t.Fatalf("expected .env to persist PLUGIN_SKILLS_MODE=summary, got:\n%s", string(envRaw))
+	}
+	_, discovered, _ := core.DiscoverSkillsDetailed(cfg.State())
+	ctxByName := map[string]string{}
+	for _, ds := range discovered {
+		ctxByName[ds.Name] = ds.ContextMode
+	}
+	if ctxByName["alpha-direct"] != "summary" || ctxByName["manual-deploy"] != "manual-only" || ctxByName["legacy-note"] != "folded" {
+		t.Fatalf("unexpected DiscoveredSkill ContextMode values: alpha-direct=%q manual-deploy=%q legacy-note=%q",
+			ctxByName["alpha-direct"], ctxByName["manual-deploy"], ctxByName["legacy-note"])
+	}
+	afterModeRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, authCtx)
+	if afterModeRes.IsError || !strings.Contains(afterModeRes.Content[0].Text, `"pluginSkillsMode":"summary"`) || !strings.Contains(afterModeRes.Content[0].Text, "ALPHA_DIRECT_PLUGIN_SKILL_DESC_SHOULD_FOLD") {
+		t.Fatalf("expected default claude_env after admin update to use summary mode, got %+v", afterModeRes)
+	}
+
+	// Case 6: Regression — disabling & re-enabling a skill via /api/ui/admin/skills works under AUTO_ENABLE_SKILLS=1
+	disReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", bytes.NewReader([]byte(`{"enabledSkills":[],"disabledSkills":["ketchup"]}`)))
+	disReq.Header.Set("Content-Type", "application/json")
+	disReq.Header.Set("X-Secret-Key", "fold-default-secret")
+	disRec := httptest.NewRecorder()
+	h.ServeHTTP(disRec, disReq)
+	if disRec.Code != http.StatusOK || !strings.Contains(disRec.Body.String(), `"disabledSkills":["ketchup"]`) {
+		t.Fatalf("expected POST /api/ui/admin/skills to persist and echo disabledSkills, status=%d body=%s", disRec.Code, disRec.Body.String())
+	}
+	disSearch := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "Slack digest"}, authCtx)
+	if disSearch.IsError || strings.Contains(disSearch.Content[0].Text, `"ketchup"`) {
+		t.Fatalf("expected disabled skill 'ketchup' to be excluded from skill_hub search even with AUTO_ENABLE_SKILLS=1, got %+v", disSearch)
+	}
+	reEnReq := httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", bytes.NewReader([]byte(`{"enabledSkills":["ketchup"]}`)))
+	reEnReq.Header.Set("Content-Type", "application/json")
+	reEnReq.Header.Set("X-Secret-Key", "fold-default-secret")
+	reEnRec := httptest.NewRecorder()
+	h.ServeHTTP(reEnRec, reEnReq)
+	if reEnRec.Code != http.StatusOK || strings.Contains(reEnRec.Body.String(), `"disabledSkills":["ketchup"]`) {
+		t.Fatalf("expected re-enabling via enabledSkills to prune ketchup from disabledSkills, status=%d body=%s", reEnRec.Code, reEnRec.Body.String())
+	}
+	reEnSearch := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "Slack digest"}, authCtx)
+	if reEnSearch.IsError || !strings.Contains(reEnSearch.Content[0].Text, `"ketchup"`) {
+		t.Fatalf("expected re-enabled 'ketchup' to appear in skill_hub search again, got %+v", reEnSearch)
+	}
+
+	// Case 7: Regression — PINNED_SKILLS supports >10 items without truncation at 10
+	cfg12 := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"PINNED_SKILLS": "p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12",
+	})
+	if len(cfg12.State().PinnedSkills) != 12 {
+		t.Fatalf("expected PINNED_SKILLS to preserve all 12 items without 10-item cap, got %d (%v)", len(cfg12.State().PinnedSkills), cfg12.State().PinnedSkills)
 	}
 }
 

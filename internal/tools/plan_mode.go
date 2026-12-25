@@ -272,10 +272,10 @@ func isActionAllowedForReadRule(toolName string, args map[string]any) (bool, str
 	switch toolName {
 	case "skill_hub":
 		switch act {
-		case "", "list", "load", "load_agent":
+		case "", "list", "search", "load", "load_agent":
 			return true, ""
 		default:
-			return false, fmt.Sprintf("skill_hub action=%q executes side effects; only read-only actions (list/load/load_agent) are allowed before plan approval", act)
+			return false, fmt.Sprintf("skill_hub action=%q executes side effects; only read-only actions (list/search/load/load_agent) are allowed before plan approval", act)
 		}
 	case "transfer_file":
 		switch act {
@@ -345,7 +345,7 @@ func isSubstantiveResearchTool(toolName string, args map[string]any) bool {
 		return true
 	case "skill_hub":
 		act := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
-		return act == "" || act == "list" || act == "load" || act == "load_agent"
+		return act == "" || act == "list" || act == "search" || act == "load" || act == "load_agent"
 	case "transfer_file":
 		act := strings.ToLower(strings.TrimSpace(strArg(args, "action")))
 		return act == "stat" || act == "read" || act == "read_chunk"

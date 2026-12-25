@@ -525,9 +525,10 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"autostart":      slow.autostart,
 			"skills":         slow.skills,
 			"skillSources":   slow.skillSources,
-			"enabledSkills":  s.EnabledSkills,
-			"disabledSkills": s.DisabledSkills,
-			"pinnedSkills":   s.PinnedSkills,
+			"enabledSkills":    s.EnabledSkills,
+			"disabledSkills":   s.DisabledSkills,
+			"pinnedSkills":     s.PinnedSkills,
+			"pluginSkillsMode": core.NormalizePluginSkillsMode(s.PluginSkillsMode),
 			"fileShares":     u.shares.List(),
 			"guidePath":      s.GuideFilePath,
 			"guideContent":   guideContent,
@@ -585,6 +586,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			PlanModeTurnIdleSeconds *int      `json:"planModeTurnIdleSeconds"`
 			PlanModeIdleMinutes     *int      `json:"planModeIdleMinutes"`
 			PlanModePrompt          *string   `json:"planModePrompt"`
+			PluginSkillsMode        *string   `json:"pluginSkillsMode"`
 		}
 		if err := readJSONBody(r, &body); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -626,6 +628,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		syncMcpWanted := false
 		resetPlanGate := false
+		refreshSkillsWanted := false
 		u.config.UpdateState(func(st *core.ConfigState) {
 			if body.Permissions != nil {
 				if v, ok := body.Permissions["allowWrites"]; ok {
@@ -660,6 +663,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				}
 				if v, ok := body.Permissions["autoEnableSkills"]; ok {
 					st.AutoEnableSkills = v
+					refreshSkillsWanted = true
 				}
 				if v, ok := body.Permissions["planModeGate"]; ok {
 					if v && !st.PlanModeGate {
@@ -674,6 +678,10 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 					wl = core.DefaultPlanModeWhitelist()
 				}
 				st.PlanModeWhitelist = wl
+			}
+			if body.PluginSkillsMode != nil {
+				st.PluginSkillsMode = core.NormalizePluginSkillsMode(*body.PluginSkillsMode)
+				refreshSkillsWanted = true
 			}
 			if body.PlanModeTurnIdleSeconds != nil {
 				secs := *body.PlanModeTurnIdleSeconds
@@ -696,6 +704,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			if body.AllowedRoots != nil {
 				st.AllowedRoots = normalizedRoots
 				syncMcpWanted = true
+				refreshSkillsWanted = true
 			}
 			if body.ServerName != nil {
 				name := strings.TrimSpace(*body.ServerName)
@@ -783,6 +792,18 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		if err := u.config.PersistToEnv(); err != nil {
 			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": t("api.err.save_env_failed", err.Error())}, nil)
 			return
+		}
+		if refreshSkillsWanted {
+			u.slowMu.RLock()
+			warm := !u.slowCache.updatedAt.IsZero() || u.slowCache.skills != nil
+			u.slowMu.RUnlock()
+			if warm {
+				_, skills, sources := core.DiscoverSkillsDetailed(u.config.State())
+				u.slowMu.Lock()
+				u.slowCache.skills = skills
+				u.slowCache.skillSources = sources
+				u.slowMu.Unlock()
+			}
 		}
 		var tlsStatus any
 		if u.localTLS != nil && (body.LocalHTTPS != nil || body.LocalTLSCert != nil || body.LocalTLSKey != nil || body.LocalTLSHosts != nil) {
@@ -1010,9 +1031,10 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodPost && p == "/api/ui/admin/skills":
 		var req struct {
-			EnabledSkills  []string `json:"enabledSkills"`
-			DisabledSkills []string `json:"disabledSkills"`
-			PinnedSkills   []string `json:"pinnedSkills"`
+			EnabledSkills    []string `json:"enabledSkills"`
+			DisabledSkills   []string `json:"disabledSkills"`
+			PinnedSkills     []string `json:"pinnedSkills"`
+			PluginSkillsMode *string  `json:"pluginSkillsMode"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -1021,26 +1043,58 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		u.config.UpdateState(func(st *core.ConfigState) {
 			if req.EnabledSkills != nil {
 				st.EnabledSkills = req.EnabledSkills
+				if req.DisabledSkills == nil && len(st.DisabledSkills) > 0 {
+					enSet := make(map[string]struct{}, len(req.EnabledSkills))
+					for _, n := range req.EnabledSkills {
+						enSet[strings.ToLower(strings.TrimSpace(n))] = struct{}{}
+					}
+					keptDis := make([]string, 0, len(st.DisabledSkills))
+					for _, d := range st.DisabledSkills {
+						if _, reEnabled := enSet[strings.ToLower(strings.TrimSpace(d))]; !reEnabled {
+							keptDis = append(keptDis, d)
+						}
+					}
+					st.DisabledSkills = keptDis
+				}
 			}
 			if req.DisabledSkills != nil {
 				st.DisabledSkills = req.DisabledSkills
+				if req.EnabledSkills == nil && len(st.EnabledSkills) > 0 {
+					disSet := make(map[string]struct{}, len(req.DisabledSkills))
+					for _, n := range req.DisabledSkills {
+						disSet[strings.ToLower(strings.TrimSpace(n))] = struct{}{}
+					}
+					keptEn := make([]string, 0, len(st.EnabledSkills))
+					for _, e := range st.EnabledSkills {
+						if _, nowDisabled := disSet[strings.ToLower(strings.TrimSpace(e))]; !nowDisabled {
+							keptEn = append(keptEn, e)
+						}
+					}
+					st.EnabledSkills = keptEn
+				}
 			}
 			if req.PinnedSkills != nil {
 				st.PinnedSkills = req.PinnedSkills
 			}
+			if req.PluginSkillsMode != nil {
+				st.PluginSkillsMode = core.NormalizePluginSkillsMode(*req.PluginSkillsMode)
+			}
 		})
 		_ = u.config.PersistToEnv()
-		_, skills, sources := core.DiscoverSkillsDetailed(u.config.State())
+		nextState := u.config.State()
+		_, skills, sources := core.DiscoverSkillsDetailed(nextState)
 		u.slowMu.Lock()
 		u.slowCache.skills = skills
 		u.slowCache.skillSources = sources
 		u.slowMu.Unlock()
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":            true,
-			"enabledSkills": u.config.State().EnabledSkills,
-			"pinnedSkills":  u.config.State().PinnedSkills,
-			"skills":        skills,
-			"sources":       sources,
+			"ok":               true,
+			"enabledSkills":    nextState.EnabledSkills,
+			"disabledSkills":   nextState.DisabledSkills,
+			"pinnedSkills":     nextState.PinnedSkills,
+			"pluginSkillsMode": core.NormalizePluginSkillsMode(nextState.PluginSkillsMode),
+			"skills":           skills,
+			"sources":          sources,
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/skills/list":
@@ -1050,10 +1104,11 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		u.slowCache.skillSources = sources
 		u.slowMu.Unlock()
 		core.SendJSON(w, http.StatusOK, map[string]any{
-			"ok":              true,
-			"primarySkillDir": primaryDir,
-			"skills":          skills,
-			"sources":         sources,
+			"ok":               true,
+			"primarySkillDir":  primaryDir,
+			"pluginSkillsMode": core.NormalizePluginSkillsMode(s.PluginSkillsMode),
+			"skills":           skills,
+			"sources":          sources,
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/skills/read":

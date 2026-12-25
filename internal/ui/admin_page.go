@@ -1159,9 +1159,19 @@ tr:hover td{background:var(--surface-2)}
         </div>
 
         <div class="card">
-          <div class="card-h">
-            <h3>本地 Skills</h3>
-            <span class="sub tnum" id="skillsCountLabel">0 项</span>
+          <div class="card-h" style="gap:10px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <h3>本地 Skills</h3>
+              <span class="sub tnum" id="skillsCountLabel">0 项</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="sub" style="font-size:12px">插件 Skills 上下文：</span>
+              <select id="pluginSkillsModeSelect" class="input" style="height:28px;width:auto;font-size:12px;padding:0 8px" onchange="setPluginSkillsMode(this.value)">
+                <option value="deferred">默认折叠（仅暴露名称）</option>
+                <option value="summary">单行摘要（首行简介）</option>
+                <option value="full">完整展开（全量描述）</option>
+              </select>
+            </div>
           </div>
           <div class="card-b">
             <div class="toolbar">
@@ -1169,6 +1179,7 @@ tr:hover td{background:var(--surface-2)}
               <div class="tabs" id="skillStatusTabs">
                 <button type="button" class="tab active" data-st="all" id="skillTabAll" onclick="setSkillStatusFilter('all')">全部</button>
                 <button type="button" class="tab" data-st="enabled" id="skillTabEnabled" onclick="setSkillStatusFilter('enabled')">已启用</button>
+                <button type="button" class="tab" data-st="folded" id="skillTabFolded" onclick="setSkillStatusFilter('folded')">已折叠</button>
                 <button type="button" class="tab" data-st="pinned" id="skillTabPinned" onclick="setSkillStatusFilter('pinned')">已置顶</button>
                 <button type="button" class="tab" data-st="disabled" id="skillTabDisabled" onclick="setSkillStatusFilter('disabled')">已禁用</button>
               </div>
@@ -2313,6 +2324,100 @@ function detectPermPreset(perms) {
   return 'custom';
 }
 
+function renderOverviewTunnelSummary() {
+  const d = state.data;
+  if (!d) return;
+  const tu = d.tunnel || {};
+  const phase = tu.phase || tu.status || 'stopped';
+  const port = d.port || 8787;
+  const providerLabel = tu.resolvedProvider || tu.mode || '';
+  const hasPublic = !!tu.publicUrl && (tu.status === 'connected' || phase === 'connected' || phase === 'degraded');
+  const isLocalHttps = !hasPublic && !!d.localHttps;
+
+  const mPort = document.getElementById('mPort');
+  const mMode = document.getElementById('mMode');
+  const modeBadge = document.getElementById('overviewModeBadge');
+  const localHint = document.getElementById('overviewLocalHint');
+
+  if (tunnelSync.adminDisconnected) {
+    if (mPort) mPort.textContent = t('连接中断');
+    if (mMode) mMode.textContent = t('与管理服务失联 · 自动探测恢复中');
+    if (modeBadge) { modeBadge.textContent = t('失联'); modeBadge.className = 'tag err'; }
+    if (localHint) localHint.style.display = 'none';
+  } else if (hasPublic && phase === 'degraded') {
+    if (mPort) mPort.textContent = t('公网 HTTPS');
+    if (mMode) mMode.textContent = t('通道 · {0} · 探测异常', providerLabel);
+    if (modeBadge) { modeBadge.textContent = t('探测异常'); modeBadge.className = 'tag warn'; }
+    if (localHint) localHint.style.display = 'none';
+  } else if (hasPublic) {
+    if (mPort) mPort.textContent = t('公网 HTTPS');
+    if (mMode) mMode.textContent = t('通道 · {0}', providerLabel);
+    if (modeBadge) { modeBadge.textContent = t('公网 HTTPS'); modeBadge.className = 'tag ok'; }
+    if (localHint) localHint.style.display = 'none';
+  } else if (phase === 'reconnecting' || phase === 'retry_wait') {
+    if (mPort) mPort.textContent = t('隧道重连中');
+    if (mMode) mMode.textContent = t('端口 :{0} · 自动重连中', port);
+    if (modeBadge) { modeBadge.textContent = t('重连中'); modeBadge.className = 'tag warn'; }
+    if (localHint) localHint.style.display = '';
+  } else if (phase === 'starting' || tu.status === 'connecting') {
+    if (mPort) mPort.textContent = t('隧道连接中');
+    if (mMode) mMode.textContent = t('端口 :{0} · 正在建立隧道', port);
+    if (modeBadge) { modeBadge.textContent = t('连接中'); modeBadge.className = 'tag warn'; }
+    if (localHint) localHint.style.display = '';
+  } else if (phase === 'error' || tu.status === 'error') {
+    if (mPort) mPort.textContent = isLocalHttps ? t('本地 HTTPS') : (':' + port);
+    if (mMode) mMode.textContent = t('端口 :{0} · 隧道异常', port);
+    if (modeBadge) { modeBadge.textContent = t('异常'); modeBadge.className = 'tag err'; }
+    if (localHint) localHint.style.display = '';
+  } else {
+    if (mPort) mPort.textContent = isLocalHttps ? t('本地 HTTPS') : (':' + port);
+    if (mMode) {
+      mMode.textContent = d.connectionMode === 'local'
+        ? (isLocalHttps ? t('端口 :{0} · 本地 HTTPS + HTTP', port) : t('仅本地回环访问'))
+        : (isLocalHttps ? t('端口 :{0} · 本地 HTTPS', port) : t('端口 :{0} · 未连隧道', port));
+    }
+    if (modeBadge) {
+      modeBadge.textContent = isLocalHttps ? t('本地 HTTPS') : t('仅本地');
+      modeBadge.className = 'tag ' + (isLocalHttps ? 'ok' : '');
+    }
+    if (localHint) localHint.style.display = '';
+  }
+
+  const tb = document.getElementById('navTunnelBadge');
+  if (tb) {
+    tb.className = 'nav-badge';
+    if (tunnelSync.adminDisconnected) {
+      tb.textContent = t('失联');
+      tb.style.background = 'var(--err-bg)';
+      tb.style.color = 'var(--err)';
+    } else if (phase === 'degraded') {
+      tb.textContent = t('检测中');
+      tb.style.background = 'var(--warn-bg)';
+      tb.style.color = 'var(--warn)';
+    } else if (phase === 'reconnecting' || phase === 'retry_wait') {
+      tb.textContent = t('重连中');
+      tb.style.background = 'var(--warn-bg)';
+      tb.style.color = 'var(--warn)';
+    } else if (phase === 'starting' || tu.status === 'connecting') {
+      tb.textContent = t('连接中');
+      tb.style.background = 'var(--warn-bg)';
+      tb.style.color = 'var(--warn)';
+    } else if (tu.status === 'connected' || phase === 'connected') {
+      tb.textContent = t('已连接');
+      tb.style.background = 'var(--ok-bg)';
+      tb.style.color = 'var(--ok)';
+    } else if (phase === 'error' || tu.status === 'error') {
+      tb.textContent = t('异常');
+      tb.style.background = 'var(--err-bg)';
+      tb.style.color = 'var(--err)';
+    } else {
+      tb.textContent = t('本地');
+      tb.style.background = '';
+      tb.style.color = '';
+    }
+  }
+}
+
 function renderOverview() {
   const d = state.data;
   if (!d) return;
@@ -2321,48 +2426,7 @@ function renderOverview() {
   document.getElementById('deviceIdTag').textContent = d.deviceId || '-';
   document.getElementById('mUptime').textContent = formatUptime(state.uptimeBase);
   document.getElementById('mPlatform').textContent = (d.platform || 'go') + ' · v' + (d.version || '');
-  const isPublic = d.tunnel?.status === 'connected' && !!d.tunnel?.publicUrl;
-  const isLocalHttps = !isPublic && !!d.localHttps;
-  document.getElementById('mPort').textContent = isPublic ? t('公网 HTTPS') : (isLocalHttps ? t('本地 HTTPS') : (':' + (d.port || 8787)));
-  document.getElementById('mMode').textContent = isPublic
-    ? t('通道 · {0}', d.tunnel.resolvedProvider || d.tunnel.mode)
-    : (d.connectionMode === 'local'
-        ? (isLocalHttps ? t('端口 :{0} · 本地 HTTPS + HTTP', d.port || 8787) : t('仅本地回环访问'))
-        : (isLocalHttps ? t('端口 :{0} · 本地 HTTPS', d.port || 8787) : t('端口 :{0} · 未连隧道', d.port || 8787)));
-  const modeBadge = document.getElementById('overviewModeBadge');
-  if (modeBadge) {
-    modeBadge.textContent = isPublic ? t('公网 HTTPS') : (isLocalHttps ? t('本地 HTTPS') : t('仅本地'));
-    modeBadge.className = 'tag ' + ((isPublic || isLocalHttps) ? 'ok' : '');
-  }
-  const localHint = document.getElementById('overviewLocalHint');
-  if (localHint) localHint.style.display = isPublic ? 'none' : '';
-  const tb = document.getElementById('navTunnelBadge');
-  const tPhase = d.tunnel?.phase || d.tunnel?.status || 'stopped';
-  if (tunnelSync.adminDisconnected) {
-    tb.textContent = t('失联');
-    tb.style.background = 'var(--err-bg)';
-    tb.style.color = 'var(--err)';
-  } else if (tPhase === 'degraded') {
-    tb.textContent = t('检测中');
-    tb.style.background = 'var(--warn-bg)';
-    tb.style.color = 'var(--warn)';
-  } else if (tPhase === 'reconnecting' || tPhase === 'retry_wait') {
-    tb.textContent = t('重连中');
-    tb.style.background = 'var(--warn-bg)';
-    tb.style.color = 'var(--warn)';
-  } else if (d.tunnel?.status === 'connected') {
-    tb.textContent = t('已连接');
-    tb.style.background = 'var(--ok-bg)';
-    tb.style.color = 'var(--ok)';
-  } else if (d.tunnel?.status === 'error') {
-    tb.textContent = t('异常');
-    tb.style.background = 'var(--err-bg)';
-    tb.style.color = 'var(--err)';
-  } else {
-    tb.textContent = t('本地');
-    tb.style.background = '';
-    tb.style.color = '';
-  }
+  renderOverviewTunnelSummary();
   document.getElementById('mRoots').textContent = String((d.allowedRoots || []).length);
   const perms = d.permissions || {};
   const enabledPerms = countCoreEnabledPerms(perms);
@@ -3332,26 +3396,73 @@ function setSkillSourceFilter(src) {
   renderSkills();
 }
 
+function isSkillEffectiveEnabled(s, enabledSet, disabledSet, autoEnable) {
+  if (s.overrideMode === 'off') return false;
+  const key = String(s.name || '').toLowerCase();
+  const prefKey = (s.plugin && key.indexOf(':') === -1) ? String(s.plugin + ':' + s.name).toLowerCase() : '';
+  if (disabledSet.has(key) || (prefKey && disabledSet.has(prefKey))) return false;
+  if (enabledSet.has(key) || (prefKey && enabledSet.has(prefKey))) return true;
+  return !!autoEnable && !s.disabled;
+}
+
+function isSkillEffectivePinned(s, pinnedSet) {
+  const key = String(s.name || '').toLowerCase();
+  if (pinnedSet.has(key)) return true;
+  if (s.plugin && key.indexOf(':') === -1 && pinnedSet.has(String(s.plugin + ':' + s.name).toLowerCase())) return true;
+  return !!s.pinned;
+}
+
+function computeSkillContextMode(s, isOn, isPin, pluginMode) {
+  if (!isOn || s.overrideMode === 'off') return 'disabled';
+  if (s.disableModelInvocation || s.overrideMode === 'user-invocable-only') return 'manual-only';
+  if (s.overrideMode === 'name-only' && !isPin) return 'folded';
+  const isPlugSkill = !!s.isPluginSkill || (String(s.source || '').startsWith('plugin-') && s.kind !== 'command' && s.kind !== 'agent');
+  if (isPlugSkill && !isPin) {
+    if (pluginMode === 'summary') return 'summary';
+    if (pluginMode !== 'full') return 'folded';
+  }
+  return 'expanded';
+}
+
+function setPluginSkillsMode(mode) {
+  if (!state.data) return;
+  state.data.pluginSkillsMode = mode || 'deferred';
+  renderSkills();
+  scheduleSkillSave(t('已更新插件 Skills 上下文策略'));
+}
+
 function renderSkills() {
   const d = state.data;
   if (!d) return;
   const all = Array.isArray(d.skills) ? d.skills : [];
   const sources = Array.isArray(d.skillSources) ? d.skillSources : [];
+  const pluginMode = d.pluginSkillsMode || 'deferred';
   skillState.list = all;
 
-  const enabled = new Set((d.enabledSkills || []).map(x => String(x).toLowerCase()));
-  const pinned = new Set((d.pinnedSkills || []).map(x => String(x).toLowerCase()));
+  const modeSel = document.getElementById('pluginSkillsModeSelect');
+  if (modeSel && modeSel.value !== pluginMode) {
+    modeSel.value = pluginMode;
+  }
 
-  let enabledCnt = 0, pinnedCnt = 0, disabledCnt = 0;
+  const enabled = new Set((d.enabledSkills || []).map(x => String(x).toLowerCase()));
+  const disabled = new Set((d.disabledSkills || []).map(x => String(x).toLowerCase()));
+  const pinned = new Set((d.pinnedSkills || []).map(x => String(x).toLowerCase()));
+  const autoEnable = !!d.permissions?.autoEnableSkills;
+
+  let enabledCnt = 0, pinnedCnt = 0, disabledCnt = 0, foldedCnt = 0;
   all.forEach(s => {
-    const key = String(s.name || '').toLowerCase();
-    if (enabled.has(key)) enabledCnt++;
+    const effOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable);
+    const isPin = isSkillEffectivePinned(s, pinned);
+    if (effOn) enabledCnt++;
     else disabledCnt++;
-    if (pinned.has(key)) pinnedCnt++;
+    if (isPin) pinnedCnt++;
+    if (computeSkillContextMode(s, effOn, isPin, pluginMode) === 'folded') foldedCnt++;
   });
 
   document.getElementById('navSkillCount').textContent = enabledCnt > 0 ? (enabledCnt + '/' + all.length) : String(all.length);
-  document.getElementById('skillsCountLabel').textContent = t('已启用 {0} / 共 {1} 项（默认关闭，按需开启）', enabledCnt, all.length);
+  document.getElementById('skillsCountLabel').textContent = autoEnable
+    ? t('已启用 {0} / 共 {1} 项（默认自动启用）', enabledCnt, all.length)
+    : t('已启用 {0} / 共 {1} 项（默认关闭，按需开启）', enabledCnt, all.length);
   const mTot = document.getElementById('skillMetricTotal');
   const mEn = document.getElementById('skillMetricEnabled');
   const mPin = document.getElementById('skillMetricPinned');
@@ -3363,10 +3474,12 @@ function renderSkills() {
 
   const tAll = document.getElementById('skillTabAll');
   const tEn = document.getElementById('skillTabEnabled');
+  const tFold = document.getElementById('skillTabFolded');
   const tPin = document.getElementById('skillTabPinned');
   const tDis = document.getElementById('skillTabDisabled');
   if (tAll) tAll.textContent = t('全部 ({0})', all.length);
   if (tEn) tEn.textContent = t('已启用 ({0})', enabledCnt);
+  if (tFold) tFold.textContent = t('已折叠 ({0})', foldedCnt);
   if (tPin) tPin.textContent = t('已置顶 ({0})', pinnedCnt);
   if (tDis) tDis.textContent = t('已禁用 ({0})', disabledCnt);
   const disAllBtn = document.getElementById('skillDisableAllBtn');
@@ -3396,11 +3509,12 @@ function renderSkills() {
 
   const q = (document.getElementById('skillSearch')?.value || '').trim().toLowerCase();
   const rows = all.map((s, idx) => ({ s, idx })).filter(({ s }) => {
-    const key = String(s.name || '').toLowerCase();
-    const isOn = enabled.has(key);
-    const isPin = pinned.has(key);
+    const isOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable);
+    const isPin = isSkillEffectivePinned(s, pinned);
+    const ctxMode = computeSkillContextMode(s, isOn, isPin, pluginMode);
     if (skillState.status === 'enabled' && !isOn) return false;
     if (skillState.status === 'disabled' && isOn) return false;
+    if (skillState.status === 'folded' && ctxMode !== 'folded') return false;
     if (skillState.status === 'pinned' && !isPin) return false;
     if (skillState.source !== 'all' && String(s.source || '') !== skillState.source) return false;
     if (q) {
@@ -3420,15 +3534,26 @@ function renderSkills() {
   }
   document.getElementById('skillsList').innerHTML = rows.map(({ s, idx }) => {
     const name = String(s.name || '');
-    const key = name.toLowerCase();
-    const isOn = enabled.has(key);
-    const isPin = pinned.has(key);
+    const isOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable);
+    const isPin = isSkillEffectivePinned(s, pinned);
+    const ctxMode = computeSkillContextMode(s, isOn, isPin, pluginMode);
+    let ctxTag = '';
+    if (ctxMode === 'folded') {
+      ctxTag = '<span class="tag warn" title="' + esc(t('claude_env 中默认折叠为名称，AI 可通过 skill_hub 搜索或按需加载')) + '">' + esc(t('默认折叠')) + '</span>';
+    } else if (ctxMode === 'summary') {
+      ctxTag = '<span class="tag" title="' + esc(t('claude_env 中仅展示首行摘要')) + '">' + esc(t('单行摘要')) + '</span>';
+    } else if (ctxMode === 'manual-only') {
+      ctxTag = '<span class="tag" title="' + esc(t('不注入模型上下文，仅手动点名调用')) + '">' + esc(t('仅手动调用')) + '</span>';
+    } else if (ctxMode === 'expanded') {
+      ctxTag = '<span class="tag ok" title="' + esc(t('claude_env 中常驻展示完整触发描述')) + '">' + esc(t('常驻展开')) + '</span>';
+    }
     return '<div class="row" style="' + (!isOn ? 'opacity:0.75' : '') + '">' +
       '<div style="min-width:0;flex:1">' +
         '<div class="row-title">' +
           '<span class="mono" title="' + esc(s.path || '') + '">' + esc(name) + '</span>' +
           (s.source ? '<span class="tag">' + esc(s.source) + '</span>' : '') +
           (isOn ? '<span class="tag ok">' + esc(t('已启用')) + '</span>' : '<span class="tag">' + esc(t('已禁用')) + '</span>') +
+          ctxTag +
           (isPin ? '<span class="tag ok">' + esc(t('已置顶')) + '</span>' : '') +
         '</div>' +
         '<div class="row-desc" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden" title="' + esc(s.description || s.path || '') + '">' + esc(s.description || s.path || '') + '</div>' +
@@ -3459,6 +3584,7 @@ async function rescanSkills() {
     if (res && state.data) {
       state.data.skills = res.skills || [];
       state.data.skillSources = res.sources || [];
+      if (res.pluginSkillsMode) state.data.pluginSkillsMode = res.pluginSkillsMode;
       renderSkills();
       toast(t('扫描完成，共发现 {0} 项本机 Skills', (res.skills || []).length));
     }
@@ -3525,14 +3651,19 @@ function scheduleSkillSave(toastMsg) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           enabledSkills: state.data?.enabledSkills || [],
-          pinnedSkills: state.data?.pinnedSkills || []
+          disabledSkills: state.data?.disabledSkills || [],
+          pinnedSkills: state.data?.pinnedSkills || [],
+          pluginSkillsMode: state.data?.pluginSkillsMode || 'deferred'
         })
       });
       if (res && state.data) {
         if (Array.isArray(res.enabledSkills)) state.data.enabledSkills = res.enabledSkills;
+        if (Array.isArray(res.disabledSkills)) state.data.disabledSkills = res.disabledSkills;
         if (Array.isArray(res.pinnedSkills)) state.data.pinnedSkills = res.pinnedSkills;
+        if (res.pluginSkillsMode) state.data.pluginSkillsMode = res.pluginSkillsMode;
         if (Array.isArray(res.skills)) state.data.skills = res.skills;
         if (Array.isArray(res.sources)) state.data.skillSources = res.sources;
+        renderSkills();
       }
       if (toastMsg) toast(toastMsg);
     } catch (err) {
@@ -3545,13 +3676,28 @@ function scheduleSkillSave(toastMsg) {
 function toggleSkillEnableByIdx(idx) {
   const sk = skillState.list[idx];
   if (!sk || !state.data) return;
-  const name = sk.name;
-  const enabled = new Set(state.data.enabledSkills || []);
-  let found = null;
-  enabled.forEach(x => { if (String(x).toLowerCase() === name.toLowerCase()) found = x; });
-  if (found !== null) enabled.delete(found); else enabled.add(name);
-  state.data.enabledSkills = Array.from(enabled);
-  sk.disabled = found !== null;
+  const name = String(sk.name || '');
+  const key = name.toLowerCase();
+  const prefKey = (sk.plugin && key.indexOf(':') === -1) ? String(sk.plugin + ':' + name).toLowerCase() : '';
+  const autoEnable = !!state.data.permissions?.autoEnableSkills;
+  const enMap = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const disMap = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const wasOn = isSkillEffectiveEnabled(sk, new Set(enMap.keys()), new Set(disMap.keys()), autoEnable);
+  const nextOn = !wasOn;
+  enMap.delete(key);
+  disMap.delete(key);
+  if (prefKey) {
+    enMap.delete(prefKey);
+    disMap.delete(prefKey);
+  }
+  if (nextOn) {
+    enMap.set(key, name);
+  } else if (autoEnable) {
+    disMap.set(key, name);
+  }
+  state.data.enabledSkills = Array.from(enMap.values());
+  state.data.disabledSkills = Array.from(disMap.values());
+  sk.disabled = !nextOn;
   renderSkills();
   scheduleSkillSave();
 }
@@ -3559,13 +3705,18 @@ function toggleSkillEnableByIdx(idx) {
 function toggleSkillPinByIdx(idx) {
   const sk = skillState.list[idx];
   if (!sk || !state.data) return;
-  const name = sk.name;
-  const pinned = new Set(state.data.pinnedSkills || []);
-  let found = null;
-  pinned.forEach(x => { if (String(x).toLowerCase() === name.toLowerCase()) found = x; });
-  if (found !== null) pinned.delete(found); else pinned.add(name);
-  state.data.pinnedSkills = Array.from(pinned);
-  sk.pinned = found === null;
+  const name = String(sk.name || '');
+  const key = name.toLowerCase();
+  const prefKey = (sk.plugin && key.indexOf(':') === -1) ? String(sk.plugin + ':' + name).toLowerCase() : '';
+  const pinMap = new Map((state.data.pinnedSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const wasPinned = pinMap.has(key) || (prefKey && pinMap.has(prefKey)) || !!sk.pinned;
+  pinMap.delete(key);
+  if (prefKey) pinMap.delete(prefKey);
+  if (!wasPinned) {
+    pinMap.set(key, name);
+  }
+  state.data.pinnedSkills = Array.from(pinMap.values());
+  sk.pinned = !wasPinned;
   renderSkills();
   scheduleSkillSave();
 }
@@ -3574,20 +3725,47 @@ function batchSetSkills(enable) {
   if (!state.data) return;
   const names = skillState.filteredNames || [];
   if (!names.length) { toast('当前列表没有可操作的技能'); return; }
-  const cur = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const autoEnable = !!state.data.permissions?.autoEnableSkills;
+  const enMap = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const disMap = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
+  const byKey = new Map((state.data.skills || []).map(s => [String(s.name || '').toLowerCase(), s]));
+  const nameSet = new Set(names.map(n => n.toLowerCase()));
   names.forEach(n => {
     const key = n.toLowerCase();
-    if (enable) cur.set(key, n);
-    else cur.delete(key);
+    const sk = byKey.get(key);
+    const prefKey = (sk && sk.plugin && key.indexOf(':') === -1) ? String(sk.plugin + ':' + sk.name).toLowerCase() : '';
+    if (prefKey) {
+      enMap.delete(prefKey);
+      disMap.delete(prefKey);
+    }
+    if (enable) {
+      enMap.set(key, n);
+      disMap.delete(key);
+    } else {
+      enMap.delete(key);
+      if (autoEnable) disMap.set(key, n);
+    }
   });
-  state.data.enabledSkills = Array.from(cur.values());
+  state.data.enabledSkills = Array.from(enMap.values());
+  state.data.disabledSkills = Array.from(disMap.values());
+  (state.data.skills || []).forEach(s => {
+    const k = String(s.name || '').toLowerCase();
+    if (nameSet.has(k)) s.disabled = !enable;
+  });
   renderSkills();
   scheduleSkillSave(enable ? t('已启用当前列表 {0} 项技能', names.length) : t('已禁用当前列表 {0} 项技能', names.length));
 }
 
 function disableAllSkills() {
   if (!state.data) return;
+  const autoEnable = !!state.data.permissions?.autoEnableSkills;
   state.data.enabledSkills = [];
+  if (autoEnable) {
+    state.data.disabledSkills = (state.data.skills || []).map(s => String(s.name || '')).filter(Boolean);
+  } else {
+    state.data.disabledSkills = [];
+  }
+  (state.data.skills || []).forEach(s => { s.disabled = true; });
   renderSkills();
   scheduleSkillSave('已禁用全部本机技能');
 }
@@ -3850,11 +4028,7 @@ function setAdminDisconnected(disconnected, detail) {
     }
     if (pill && !state.clientStopped) pill.classList.add('offline');
     if (pillText && !state.clientStopped) pillText.textContent = t('连接已中断');
-    const navBadge = document.getElementById('navTunnelBadge');
-    if (navBadge) {
-      navBadge.className = 'badge err';
-      navBadge.textContent = t('连接中断');
-    }
+    renderOverviewTunnelSummary();
     const statusTag = document.getElementById('tunnelStatusTag');
     if (statusTag) {
       statusTag.className = 'tag err';
@@ -3864,6 +4038,7 @@ function setAdminDisconnected(disconnected, detail) {
     if (banner) banner.classList.remove('show');
     if (pill && !state.clientStopped) pill.classList.remove('offline');
     if (pillText && !state.clientStopped) pillText.textContent = t('运行中');
+    renderOverviewTunnelSummary();
   }
 }
 
@@ -3891,21 +4066,7 @@ function renderTunnelStatusOnly() {
   if (!state.data) return;
   const tu = state.data.tunnel || {};
   const phase = tu.phase || tu.status || 'stopped';
-  const navBadge = document.getElementById('navTunnelBadge');
-  if (navBadge) {
-    const phaseMap = {
-      connected: ['ok', '已连接'],
-      degraded: ['warn', '探测异常'],
-      reconnecting: ['warn', '重连中'],
-      retry_wait: ['warn', '等待重试'],
-      starting: ['warn', '连接中'],
-      error: ['err', '异常'],
-      stopped: ['', '未开启']
-    };
-    const pm = phaseMap[phase] || ['', '未开启'];
-    navBadge.className = 'badge' + (pm[0] ? ' ' + pm[0] : '');
-    navBadge.textContent = t(pm[1]);
-  }
+  renderOverviewTunnelSummary();
   const stTag = document.getElementById('tunnelStatusTag');
   if (stTag) {
     const tagMap = {
@@ -3922,15 +4083,30 @@ function renderTunnelStatusOnly() {
     stTag.textContent = t(tm[1]);
   }
   const provSub = document.getElementById('tunnelProviderSub');
-  if (provSub && tu.provider) {
-    provSub.textContent = t('当前模式：{0} · 通道：{1}', tu.mode || 'none', tu.provider);
+  const resolvedProv = tu.resolvedProvider || tu.mode || '';
+  if (provSub) {
+    if (phase === 'degraded') {
+      provSub.textContent = t('当前通道：{0}（健康检查异常）', resolvedProv);
+    } else if (phase === 'reconnecting') {
+      provSub.textContent = t('正在自动重连：{0}（第 {1} 次）', resolvedProv, tu.retryAttempt || 1);
+    } else if (phase === 'retry_wait') {
+      provSub.textContent = t('通道 {0} 已排期自动重连（第 {1} 次）', resolvedProv, tu.retryAttempt || 1);
+    } else if (tu.status === 'connected' || phase === 'connected') {
+      provSub.textContent = t('当前通道：{0}', resolvedProv);
+    } else if (phase === 'starting' || tu.status === 'connecting') {
+      provSub.textContent = t('正在建立通道：{0}', resolvedProv);
+    } else if (phase === 'error' || tu.status === 'error') {
+      provSub.textContent = t('最近尝试：{0}', resolvedProv);
+    } else {
+      provSub.textContent = t('未启用公网穿透');
+    }
   }
   const connBox = document.getElementById('tunnelConnectedBox');
   const pubEl = document.getElementById('tunnelPublicUrl');
   const localHint = document.getElementById('tunnelLocalHint');
   if (tu.publicUrl && (tu.status === 'connected' || phase === 'connected' || phase === 'degraded')) {
     if (connBox) connBox.style.display = '';
-    if (pubEl) pubEl.textContent = tu.publicUrl + '/mcp';
+    if (pubEl) pubEl.textContent = tu.publicUrl;
     if (localHint) localHint.style.display = 'none';
   } else {
     if (connBox) connBox.style.display = 'none';
@@ -4003,25 +4179,40 @@ function applyTunnelSnapshot(snap, opts) {
     if (rev > 0) tunnelSync.lastRevision = rev;
   }
   tunnelSync.lastSyncAt = Date.now();
-  if (tunnelSync.adminDisconnected) {
-    setAdminDisconnected(false);
-  }
   if (state.data) {
-    const prevUrl = state.data.tunnel?.publicUrl || '';
+    const prevMcpUrl = state.data.mcpUrl || '';
+    const prevPubUrl = state.data.publicUrl || '';
     state.data.tunnel = snap;
-    if (snap.publicUrl && snap.publicUrl !== prevUrl) {
+    const phase = snap.phase || snap.status || 'stopped';
+    const hasPublic = !!snap.publicUrl && (snap.status === 'connected' || phase === 'connected' || phase === 'degraded');
+    const mcpPath = state.data.mcpPath || '/mcp';
+    const secretKey = state.data.secretKey || '';
+    if (hasPublic) {
       state.data.publicUrl = snap.publicUrl;
-      if (state.data.secretKey) {
-        state.data.mcpUrl = snap.publicUrl.replace(/\/+$/, '') + '/mcp?key=' + encodeURIComponent(state.data.secretKey);
-      }
-      const mcpEl = document.getElementById('mcpUrlText');
-      if (mcpEl) mcpEl.textContent = state.revealed ? state.data.mcpUrl : maskUrl(state.data.mcpUrl);
-      const snipEl = document.getElementById('snippetCode');
-      if (snipEl) snipEl.textContent = buildSnippet(state.snippet);
+      const pubMcp = snap.publicMcpUrl || (snap.publicUrl.replace(/\/+$/, '') + mcpPath);
+      state.data.publicMcpUrl = pubMcp;
+      state.data.mcpUrl = secretKey ? (pubMcp + '?secret-key=' + secretKey) : pubMcp;
+    } else {
+      state.data.publicUrl = '';
+      state.data.publicMcpUrl = '';
+      const localScheme = state.data.localHttps ? 'https' : 'http';
+      const localBase = localScheme + '://127.0.0.1:' + (state.data.port || 8787) + mcpPath;
+      state.data.mcpUrl = secretKey ? (localBase + '?secret-key=' + secretKey) : localBase;
+    }
+    if (tunnelSync.adminDisconnected) {
+      setAdminDisconnected(false);
     }
     if (!opts || !opts.skipRender) {
+      if (state.data.mcpUrl !== prevMcpUrl || state.data.publicUrl !== prevPubUrl) {
+        const mcpEl = document.getElementById('mcpUrlText');
+        if (mcpEl) mcpEl.textContent = state.revealed ? state.data.mcpUrl : maskUrl(state.data.mcpUrl);
+        const snipEl = document.getElementById('snippetCode');
+        if (snipEl) snipEl.textContent = buildSnippet(state.snippet);
+      }
       renderTunnelStatusOnly();
     }
+  } else if (tunnelSync.adminDisconnected) {
+    setAdminDisconnected(false);
   }
   return true;
 }

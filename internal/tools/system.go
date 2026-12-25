@@ -94,11 +94,24 @@ func buildSystemTools(
 				primaryDir, skills := core.DiscoverSkills(s)
 				var skillOut any
 				if boolArg(args, "includeSkillDetails", false) {
-					skillOut = skills
+					visible := make([]core.DiscoveredSkill, 0, len(skills))
+					for _, sk := range skills {
+						if sk.Disabled || sk.ContextMode == "manual-only" || sk.Kind == "agent" {
+							continue
+						}
+						switch sk.ContextMode {
+						case "folded":
+							sk.Description = ""
+						case "summary":
+							sk.Description = core.CompactFirstLineSummary(sk.Description, 180)
+						}
+						visible = append(visible, sk)
+					}
+					skillOut = visible
 				} else {
 					names := make([]string, 0, len(skills))
 					for _, sk := range skills {
-						if !sk.Disabled {
+						if !sk.Disabled && sk.ContextMode != "manual-only" && sk.Kind != "agent" {
 							names = append(names, sk.Name)
 						}
 					}
@@ -1059,7 +1072,7 @@ func buildSystemTools(
 				sourceFilter := strings.ToLower(strings.TrimSpace(strArg(args, "source")))
 				filtered := make([]core.DiscoveredSkill, 0, len(skills))
 				for _, sk := range skills {
-					if !includeDisabled && sk.Disabled {
+					if !includeDisabled && (sk.Disabled || sk.ContextMode == "manual-only" || sk.Kind == "agent") {
 						continue
 					}
 					if sourceFilter != "" && strings.ToLower(sk.Source) != sourceFilter {
@@ -1069,6 +1082,19 @@ func buildSystemTools(
 						hay := strings.ToLower(sk.Name + " " + sk.Description + " " + sk.Source)
 						if !strings.Contains(hay, query) {
 							continue
+						}
+					}
+					if !includeDisabled {
+						if query == "" {
+							switch sk.ContextMode {
+							case "folded":
+								sk.Description = ""
+							case "summary":
+								sk.Description = core.CompactFirstLineSummary(sk.Description, 180)
+							}
+						} else if sk.ContextMode == "folded" && len(sk.Description) > 600 {
+							cut, _ := core.TruncateUTF8Bytes(sk.Description, 600)
+							sk.Description = cut + "..."
 						}
 					}
 					filtered = append(filtered, sk)
