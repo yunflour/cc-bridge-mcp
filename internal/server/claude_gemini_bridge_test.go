@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -2389,14 +2390,16 @@ func TestClaudeEnvFoldsPluginSkillsByDefault(t *testing.T) {
 	if defParsed.PluginSkillsMode != "deferred" {
 		t.Fatalf("expected default pluginSkillsMode='deferred', got %q", defParsed.PluginSkillsMode)
 	}
-	// Verify exact deduplicated plugin SkillsCount (alpha: 6 unique skills + 1 command = 7, NOT 8; docpack: 1, NOT 2)
-	plugCounts := map[string]int{}
+	// Verify exact deduplicated non-overlapping plugin counts (alpha: 6 unique skills + 1 command, NOT 7 skills; docpack: 1, NOT 2)
+	plugByName := map[string]core.ClaudePluginSummary{}
 	for _, p := range defParsed.Plugins {
-		plugCounts[p.Name] = p.SkillsCount
+		plugByName[p.Name] = p
 	}
-	if plugCounts["alpha"] != 7 || plugCounts["beta"] != 1 || plugCounts["docpack"] != 1 {
-		t.Fatalf("unexpected deduplicated plugin SkillsCount: alpha=%d (want 7), beta=%d (want 1), docpack=%d (want 1)",
-			plugCounts["alpha"], plugCounts["beta"], plugCounts["docpack"])
+	if plugByName["alpha"].SkillsCount != 6 || plugByName["alpha"].CommandsCount != 1 ||
+		plugByName["beta"].SkillsCount != 1 || plugByName["beta"].CommandsCount != 0 ||
+		plugByName["docpack"].SkillsCount != 1 || plugByName["docpack"].CommandsCount != 0 {
+		t.Fatalf("unexpected deduplicated plugin counts: alpha=%+v (want skills=6,cmds=1), beta=%+v (want skills=1,cmds=0), docpack=%+v (want skills=1,cmds=0)",
+			plugByName["alpha"], plugByName["beta"], plugByName["docpack"])
 	}
 	if defParsed.SkillsCount != len(defParsed.Skills) {
 		t.Fatalf("expected skillsCount (%d) == len(skills) (%d)", defParsed.SkillsCount, len(defParsed.Skills))
@@ -2839,6 +2842,307 @@ func TestV042SkillIdentityDisablePinBudgetAndScriptGuard(t *testing.T) {
 		t.Fatalf("reconstructed claude_env lost skills: ok=%v skillsCount=%d len=%d", fullEnv.OK, fullEnv.SkillsCount, len(fullEnv.Skills))
 	}
 }
+
+func TestPerSkillContextModeSliderAndOverrides(t *testing.T) {
+	baseTmp := t.TempDir()
+	fakeClaudeHome := filepath.Join(baseTmp, ".claude")
+	wsDir := filepath.Join(baseTmp, "workspace")
+	_ = os.MkdirAll(fakeClaudeHome, 0o755)
+	_ = os.MkdirAll(wsDir, 0o755)
+	t.Setenv("CLAUDE_CONFIG_DIR", fakeClaudeHome)
+	t.Setenv("USERPROFILE", baseTmp)
+	t.Setenv("HOME", baseTmp)
+	t.Setenv("DOTENV_CONFIG_PATH", "")
+
+	// 1. User skills: user-fold (will be folded) & user-manual (will be manual-only)
+	userFoldDir := filepath.Join(fakeClaudeHome, "skills", "user-fold")
+	_ = os.MkdirAll(userFoldDir, 0o755)
+	_ = os.WriteFile(filepath.Join(userFoldDir, "SKILL.md"), []byte("---\nname: user-fold\ndescription: USER_FOLD_UNIQUE_TRIGGER for bibliography checks\n---\nUSER_FOLD_BODY\n"), 0o644)
+
+	userManualDir := filepath.Join(fakeClaudeHome, "skills", "user-manual")
+	_ = os.MkdirAll(userManualDir, 0o755)
+	_ = os.WriteFile(filepath.Join(userManualDir, "SKILL.md"), []byte("---\nname: user-manual\ndescription: USER_MANUAL_UNIQUE_TRIGGER for dangerous cleanup\n---\nUSER_MANUAL_BODY\n"), 0o644)
+
+	// 2. Global subagents: ag-fold (will be folded) & ag-manual (will be manual-only)
+	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "agents"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "agents", "ag-fold.md"), []byte("---\nname: ag-fold\ndescription: AGENT_FOLD_DESC\n---\nAGENT_FOLD_BODY\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "agents", "ag-manual.md"), []byte("---\nname: ag-manual\ndescription: AGENT_MANUAL_DESC\n---\nAGENT_MANUAL_BODY\n"), 0o644)
+
+	// 3. Plugin `alpha`:
+	//    - plug-expand (normal plugin skill, default folded -> override to expanded)
+	//    - plug-pin-fold (pinned plugin skill -> override to folded, proving CustomMode > Pinned)
+	//    - plug-front-manual (disable-model-invocation: true -> override to folded, then expanded)
+	//    - command `alpha:plan` (commands/*.md, default expanded -> override to manual-only)
+	alphaRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "test-market", "alpha", "1.0.0")
+	_ = os.MkdirAll(filepath.Join(alphaRoot, ".claude-plugin"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"alpha","version":"1.0.0","description":"Alpha plugin"}`), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "plug-expand"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "skills", "plug-expand", "SKILL.md"), []byte("---\nname: plug-expand\ndescription: PLUG_EXPAND_FULL_DESC\n---\nPLUG_EXPAND_BODY\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "plug-pin-fold"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "skills", "plug-pin-fold", "SKILL.md"), []byte("---\nname: plug-pin-fold\ndescription: PLUG_PIN_FOLD_DESC_HIDDEN\n---\nPLUG_PIN_FOLD_BODY\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "plug-front-manual"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "skills", "plug-front-manual", "SKILL.md"), []byte("---\nname: plug-front-manual\ndescription: PLUG_FRONT_MANUAL_KEYWORD release gate\ndisable-model-invocation: true\n---\nPLUG_FRONT_MANUAL_BODY\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "commands"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "commands", "plan.md"), []byte("---\ndescription: ALPHA_PLAN_CMD_DESC\n---\nALPHA_PLAN_CMD_BODY\n"), 0o644)
+	// Same-name compatibility stub command (mirrors oh-my-claudecode commands/accounts.md -> skills/accounts/SKILL.md)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "commands", "plug-expand.md"), []byte("---\ndescription: \"\"\n---\nCompat stub forwarding to skills/plug-expand/SKILL.md\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(alphaRoot, "agents"), 0o755)
+	_ = os.WriteFile(filepath.Join(alphaRoot, "agents", "bot.md"), []byte("---\nname: bot\ndescription: ALPHA_BOT_AGENT_DESC\n---\nALPHA_BOT_BODY\n"), 0o644)
+
+	installedJSON, _ := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"alpha@test-market": []map[string]any{{"scope": "user", "installPath": alphaRoot, "version": "1.0.0"}},
+		},
+	})
+	_ = os.MkdirAll(filepath.Join(fakeClaudeHome, "plugins"), 0o755)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "plugins", "installed_plugins.json"), installedJSON, 0o644)
+	_ = os.WriteFile(filepath.Join(fakeClaudeHome, "settings.json"), []byte(`{"enabledPlugins":{"alpha@test-market":true}}`), 0o644)
+
+	cfg := core.NewRuntimeConfigWithOverrides(wsDir, map[string]string{
+		"LOCAL_CONTROL_ROOTS": wsDir,
+		"AUTO_ENABLE_SKILLS":  "1",
+		"PLUGIN_SKILLS_MODE":  "deferred",
+		"PINNED_SKILLS":       "alpha:plug-pin-fold",
+		"SECRET_KEY":          "slider-mode-secret",
+	})
+	srv := server.New(cfg)
+	defer srv.Close()
+	authCtx := core.AuthContext{Kind: "secret-key"}
+	h := srv.Handler()
+
+	// 1. Rendered /admin HTML must expose multi-node depth slider and new tabs
+	adminHTML := ui.RenderAdminConsoleHTML("test-node", core.Version, "zh-CN", "zh-CN")
+	for _, must := range []string{`depth-slider`, `setSkillModeByIdx`, `resetSkillModeByIdx`, `id="skillTabExpanded"`, `id="skillTabManual"`} {
+		if !strings.Contains(adminHTML, must) {
+			t.Fatalf("expected /admin HTML to contain %q", must)
+		}
+	}
+
+	// 2. Submit per-skill modes via POST /api/ui/admin/skills and verify .env persistence + reload
+	postPayload := map[string]any{
+		"skillModes": map[string]string{
+			"user-fold":               "folded",
+			"user-manual":             "manual-only",
+			"alpha:plug-expand":       "expanded",
+			"alpha:plug-pin-fold":     "folded",
+			"alpha:plug-front-manual": "folded",
+			"alpha:plan":              "manual-only",
+			"agent:ag-fold":           "folded",
+			"agent:ag-manual":         "manual-only",
+		},
+	}
+	postBody, _ := json.Marshal(postPayload)
+	req := httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", bytes.NewReader(postBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Secret-Key", "slider-mode-secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/ui/admin/skills failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"skillModes"`) || !strings.Contains(rec.Body.String(), `"user-fold":"folded"`) {
+		t.Fatalf("expected response to echo skillModes, got: %s", rec.Body.String())
+	}
+	envRaw, err := os.ReadFile(filepath.Join(wsDir, ".env"))
+	if err != nil {
+		t.Fatalf("failed to read persisted .env: %v", err)
+	}
+	envStr := string(envRaw)
+	for _, expect := range []string{
+		"SKILL_MODES=",
+		"user-fold=folded",
+		"user-manual=manual-only",
+		"alpha:plug-expand=expanded",
+		"alpha:plug-pin-fold=folded",
+		"alpha:plug-front-manual=folded",
+		"alpha:plan=manual-only",
+		"agent:ag-fold=folded",
+		"agent:ag-manual=manual-only",
+	} {
+		if !strings.Contains(envStr, expect) {
+			t.Fatalf("expected persisted .env to contain %q, got:\n%s", expect, envStr)
+		}
+	}
+	// Reload from disk and verify RuntimeConfig picks up SKILL_MODES cleanly
+	if !cfg.Reload(true) {
+		t.Fatalf("expected cfg.Reload(true) to succeed")
+	}
+	if got := cfg.State().SkillModes["alpha:plug-expand"]; got != "expanded" {
+		t.Fatalf("expected reloaded SkillModes[alpha:plug-expand]='expanded', got %q", got)
+	}
+
+	// 3. Verify claude_env reflects every single per-skill & per-agent override
+	envRes := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, authCtx)
+	if envRes.IsError {
+		t.Fatalf("claude_env failed: %+v", envRes)
+	}
+	var envDoc struct {
+		OK                    bool                       `json:"ok"`
+		Plugins               []core.ClaudePluginSummary `json:"plugins"`
+		Skills                []core.ClaudeSkillEntry    `json:"skills"`
+		DeferredSkills        []string                   `json:"deferredSkills"`
+		DeferredPluginSkills  map[string][]string        `json:"deferredPluginSkills"`
+		ManualOnlySkillsCount int                        `json:"manualOnlySkillsCount"`
+		Agents                []core.ClaudeAgentEntry    `json:"agents"`
+		DeferredAgents        []string                   `json:"deferredAgents"`
+		ManualOnlyAgentsCount int                        `json:"manualOnlyAgentsCount"`
+	}
+	if err := json.Unmarshal([]byte(envRes.Content[0].Text), &envDoc); err != nil {
+		t.Fatalf("invalid claude_env JSON: %v", err)
+	}
+	rawEnv := envRes.Content[0].Text
+
+	// plug-expand must be expanded in skills; user-fold & plug-pin-fold & plug-front-manual must NOT have descriptions in skills
+	if !strings.Contains(rawEnv, "PLUG_EXPAND_FULL_DESC") {
+		t.Fatalf("expected alpha:plug-expand to be expanded in claude_env, got:\n%s", rawEnv)
+	}
+	for _, hiddenDesc := range []string{"USER_FOLD_UNIQUE_TRIGGER", "USER_MANUAL_UNIQUE_TRIGGER", "PLUG_PIN_FOLD_DESC_HIDDEN", "PLUG_FRONT_MANUAL_KEYWORD", "ALPHA_PLAN_CMD_DESC", "AGENT_FOLD_DESC", "AGENT_MANUAL_DESC"} {
+		if strings.Contains(rawEnv, hiddenDesc) {
+			t.Fatalf("did not expect folded/manual description %q in claude_env:\n%s", hiddenDesc, rawEnv)
+		}
+	}
+	if !slices.Contains(envDoc.DeferredSkills, "user-fold") {
+		t.Fatalf("expected user-fold in deferredSkills, got %v", envDoc.DeferredSkills)
+	}
+	alphaDef := envDoc.DeferredPluginSkills["alpha"]
+	if !slices.Contains(alphaDef, "plug-pin-fold") || !slices.Contains(alphaDef, "plug-front-manual") {
+		t.Fatalf("expected plug-pin-fold and plug-front-manual in deferredPluginSkills[alpha], got %v", alphaDef)
+	}
+	if envDoc.ManualOnlySkillsCount != 2 {
+		t.Fatalf("expected manualOnlySkillsCount=2 (user-manual + alpha:plan), got %d", envDoc.ManualOnlySkillsCount)
+	}
+	if !slices.Contains(envDoc.DeferredAgents, "ag-fold") || envDoc.ManualOnlyAgentsCount != 1 {
+		t.Fatalf("expected ag-fold in deferredAgents and manualOnlyAgentsCount=1, got deferred=%v manual=%d", envDoc.DeferredAgents, envDoc.ManualOnlyAgentsCount)
+	}
+
+	// 4. Verify skill_hub search & load parity
+	// 4a. Folded user skill is searchable & loadable
+	sFold := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "bibliography"}, authCtx)
+	if sFold.IsError || !strings.Contains(sFold.Content[0].Text, `"user-fold"`) {
+		t.Fatalf("expected folded user skill to be searchable, got: %+v", sFold)
+	}
+	if lFold := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "user-fold"}, authCtx); lFold.IsError || !strings.Contains(lFold.Content[0].Text, "USER_FOLD_BODY") {
+		t.Fatalf("expected folded user skill to load cleanly, got: %+v", lFold)
+	}
+	// 4b. Manual-only user skill & command are hidden from default search, visible with include_manual=true, and loadable by name
+	sMan := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "USER_MANUAL_UNIQUE_TRIGGER"}, authCtx)
+	if sMan.IsError || !strings.Contains(sMan.Content[0].Text, `"count":0`) {
+		t.Fatalf("expected manual-only user skill excluded from default search, got: %+v", sMan)
+	}
+	sManInc := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "USER_MANUAL_UNIQUE_TRIGGER", "include_manual": true}, authCtx)
+	if sManInc.IsError || !strings.Contains(sManInc.Content[0].Text, `"user-manual"`) {
+		t.Fatalf("expected manual-only user skill visible with include_manual=true, got: %+v", sManInc)
+	}
+	if lMan := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "user-manual"}, authCtx); lMan.IsError || !strings.Contains(lMan.Content[0].Text, "USER_MANUAL_BODY") {
+		t.Fatalf("expected manual-only user skill to load by name, got: %+v", lMan)
+	}
+	if lCmd := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load", "skill_name": "alpha:plan"}, authCtx); lCmd.IsError || !strings.Contains(lCmd.Content[0].Text, "ALPHA_PLAN_CMD_BODY") {
+		t.Fatalf("expected manual-only plugin command alpha:plan to load by name, got: %+v", lCmd)
+	}
+	// 4c. Frontmatter disable-model-invocation skill overridden to folded IS searchable!
+	sFront := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "PLUG_FRONT_MANUAL_KEYWORD"}, authCtx)
+	if sFront.IsError || !strings.Contains(sFront.Content[0].Text, `"plug-front-manual"`) {
+		t.Fatalf("expected frontmatter manual-only skill overridden to folded to be searchable, got: %+v", sFront)
+	}
+	// 4d. Manual-only agent hidden from default search, loadable via load_agent; folded agent searchable
+	sAgMan := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "AGENT_MANUAL_DESC"}, authCtx)
+	if sAgMan.IsError || !strings.Contains(sAgMan.Content[0].Text, `"agentsCount":0`) {
+		t.Fatalf("expected manual-only agent excluded from default search, got: %+v", sAgMan)
+	}
+	if lAgMan := srv.Registry.CallTool("skill_hub", map[string]any{"action": "load_agent", "skill_name": "ag-manual"}, authCtx); lAgMan.IsError || !strings.Contains(lAgMan.Content[0].Text, "AGENT_MANUAL_BODY") {
+		t.Fatalf("expected manual-only agent to load via load_agent, got: %+v", lAgMan)
+	}
+	sAgFold := srv.Registry.CallTool("skill_hub", map[string]any{"action": "search", "query": "AGENT_FOLD_DESC"}, authCtx)
+	if sAgFold.IsError || !strings.Contains(sAgFold.Content[0].Text, `"ag-fold"`) {
+		t.Fatalf("expected folded agent to be searchable, got: %+v", sAgFold)
+	}
+
+	// 5. Overriding frontmatter manual-only skill to expanded puts full description in claude_env
+	postBody2, _ := json.Marshal(map[string]any{
+		"skillModes": map[string]string{
+			"alpha:plug-front-manual": "expanded",
+		},
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/ui/admin/skills", bytes.NewReader(postBody2))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Secret-Key", "slider-mode-secret")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second POST /api/ui/admin/skills failed: status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	envRes2 := srv.Registry.CallTool("claude_env", map[string]any{"syncMcp": false, "includePrompts": false}, authCtx)
+	if envRes2.IsError || !strings.Contains(envRes2.Content[0].Text, "PLUG_FRONT_MANUAL_KEYWORD") {
+		t.Fatalf("expected frontmatter manual-only skill overridden to expanded to expose full description in claude_env, got:\n%s", envRes2.Content[0].Text)
+	}
+
+	// 6. Verify exact count consistency across claude_env.plugins, skill_hub(list, include_manual=true), and local_skills(includeDisabled=true)
+	var alphaPlug *core.ClaudePluginSummary
+	for i := range envDoc.Plugins {
+		if envDoc.Plugins[i].Name == "alpha" {
+			alphaPlug = &envDoc.Plugins[i]
+			break
+		}
+	}
+	if alphaPlug == nil {
+		t.Fatalf("expected plugin alpha in claude_env.plugins, got %+v", envDoc.Plugins)
+	}
+	// alpha has 3 skills (plug-expand, plug-pin-fold, plug-front-manual), 1 unique command (plan; compat stub plug-expand.md deduplicated), and 1 agent (bot)
+	if alphaPlug.SkillsCount != 3 || alphaPlug.CommandsCount != 1 || alphaPlug.AgentsCount != 1 {
+		t.Fatalf("expected alpha plugin counts skills=3 commands=1 agents=1 (deduping compat stub), got skills=%d commands=%d agents=%d",
+			alphaPlug.SkillsCount, alphaPlug.CommandsCount, alphaPlug.AgentsCount)
+	}
+	shList := srv.Registry.CallTool("skill_hub", map[string]any{"action": "list", "plugin": "alpha", "include_manual": true}, authCtx)
+	if shList.IsError {
+		t.Fatalf("skill_hub(list, plugin=alpha) failed: %+v", shList)
+	}
+	var shDoc struct {
+		Count       int `json:"count"`
+		AgentsCount int `json:"agentsCount"`
+	}
+	if err := json.Unmarshal([]byte(shList.Content[0].Text), &shDoc); err != nil {
+		t.Fatalf("invalid skill_hub list JSON: %v", err)
+	}
+	if shDoc.Count != alphaPlug.SkillsCount+alphaPlug.CommandsCount || shDoc.AgentsCount != alphaPlug.AgentsCount {
+		t.Fatalf("skill_hub list counts (%d skills/cmds, %d agents) disagree with plugin summary (%d+%d, %d)",
+			shDoc.Count, shDoc.AgentsCount, alphaPlug.SkillsCount, alphaPlug.CommandsCount, alphaPlug.AgentsCount)
+	}
+	lsAll := srv.Registry.CallTool("local_skills", map[string]any{"action": "list", "source": "plugin-alpha", "includeDisabled": true}, authCtx)
+	if lsAll.IsError {
+		t.Fatalf("local_skills(list, includeDisabled=true) failed: %+v", lsAll)
+	}
+	var lsDoc struct {
+		Total   int                      `json:"total"`
+		Skills  []core.DiscoveredSkill   `json:"skills"`
+		Sources []core.SkillCandidateDir `json:"sources"`
+	}
+	if err := json.Unmarshal([]byte(lsAll.Content[0].Text), &lsDoc); err != nil {
+		t.Fatalf("invalid local_skills JSON: %v", err)
+	}
+	if lsDoc.Total != shDoc.Count {
+		t.Fatalf("expected local_skills(includeDisabled=true, source=plugin-alpha) total=%d matching skill_hub count=%d (agents excluded), got %d",
+			shDoc.Count, shDoc.Count, lsDoc.Total)
+	}
+	for _, sk := range lsDoc.Skills {
+		if sk.Kind == "agent" {
+			t.Fatalf("local_skills must never include Kind=='agent' entries even with includeDisabled=true: %+v", sk)
+		}
+	}
+	alphaSrcCount := -1
+	for _, sc := range lsDoc.Sources {
+		if sc.ID == "plugin-alpha" {
+			alphaSrcCount = sc.Count
+		}
+		if sc.ID == "claude-agents" {
+			t.Fatalf("local_skills sources should omit agent-only source 'claude-agents': %+v", lsDoc.Sources)
+		}
+	}
+	if alphaSrcCount != shDoc.Count {
+		t.Fatalf("expected local_skills source plugin-alpha count=%d matching skill_hub count=%d, got %d", shDoc.Count, shDoc.Count, alphaSrcCount)
+	}
+}
+
 
 
 

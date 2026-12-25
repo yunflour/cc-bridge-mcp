@@ -21,6 +21,8 @@ type DiscoveredSkill struct {
 	IsPluginSkill          bool   `json:"isPluginSkill,omitempty"`
 	DisableModelInvocation bool   `json:"disableModelInvocation,omitempty"`
 	OverrideMode           string `json:"overrideMode,omitempty"`
+	CustomMode             string `json:"customMode,omitempty"`
+	DefaultContextMode     string `json:"defaultContextMode,omitempty"`
 	ContextMode            string `json:"contextMode,omitempty"`
 	Disabled               bool   `json:"disabled"`
 	Pinned                 bool   `json:"pinned"`
@@ -475,19 +477,38 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 			sk.OverrideMode = ResolveSkillOverride(claudeSettings.SkillOverrides, sk.Name, sk.Plugin)
 		}
 		sk.Pinned = pinnedSet[key] || pinnedSet[name]
+		rawCustom := s.SkillModes[key]
+		if rawCustom == "" {
+			rawCustom = s.SkillModes[name]
+		}
+		sk.CustomMode = NormalizeSkillContextModeOverride(rawCustom)
+
+		switch {
+		case sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only":
+			sk.DefaultContextMode = "manual-only"
+		case !sk.Pinned && (sk.OverrideMode == "name-only" || (sk.IsPluginSkill && pluginMode == "deferred")):
+			sk.DefaultContextMode = "folded"
+		case !sk.Pinned && sk.IsPluginSkill && pluginMode == "summary":
+			sk.DefaultContextMode = "summary"
+		default:
+			sk.DefaultContextMode = "expanded"
+		}
+
 		enabled := s.AutoEnableSkills || enabledSet[key] || enabledSet[name]
-		sk.Disabled = !enabled || disabledSet[key] || disabledSet[name] || sk.OverrideMode == "off"
+		explicitlyDisabled := !enabled || disabledSet[key] || disabledSet[name]
+		// settings.json 中的 skillOverrides="off" 默认禁用，但若用户在 /admin 显式配置了 CustomMode 且未被 DisabledSkills 禁用，则以用户配置为准。
+		sk.Disabled = explicitlyDisabled || (sk.OverrideMode == "off" && sk.CustomMode == "")
 		switch {
 		case sk.Disabled:
 			sk.ContextMode = "disabled"
-		case sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only":
-			sk.ContextMode = "manual-only"
-		case !sk.Pinned && (sk.OverrideMode == "name-only" || (sk.IsPluginSkill && pluginMode == "deferred")):
-			sk.ContextMode = "folded"
-		case !sk.Pinned && sk.IsPluginSkill && pluginMode == "summary":
-			sk.ContextMode = "summary"
+		case sk.CustomMode != "":
+			sk.ContextMode = sk.CustomMode
 		default:
-			sk.ContextMode = "expanded"
+			sk.ContextMode = sk.DefaultContextMode
+		}
+		if sk.agent != nil {
+			sk.agent.CustomMode = sk.CustomMode
+			sk.agent.ContextMode = sk.ContextMode
 		}
 	}
 	for _, sc := range sourceOrder {

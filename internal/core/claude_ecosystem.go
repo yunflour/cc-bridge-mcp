@@ -61,6 +61,8 @@ type ClaudeSkillEntry struct {
 	HasScripts             bool     `json:"hasScripts,omitempty"`
 	Scripts                []string `json:"scripts,omitempty"`
 	Pinned                 bool     `json:"-"`
+	CustomMode             string   `json:"-"`
+	ContextMode            string   `json:"-"`
 	SkillFile              string   `json:"-"`
 	SkillDir               string   `json:"-"`
 }
@@ -73,6 +75,8 @@ type ClaudeAgentEntry struct {
 	Model       string   `json:"model,omitempty"`
 	Scope       string   `json:"scope"`
 	Source      string   `json:"source"`
+	CustomMode  string   `json:"-"`
+	ContextMode string   `json:"-"`
 	AgentFile   string   `json:"-"`
 }
 
@@ -988,7 +992,7 @@ func loadPluginSummaryFromRoot(pluginRoot, pluginID, scope, cHome string, enable
 		Version:       pm.Version,
 		Description:   pm.Description,
 		Scope:         scope,
-		SkillsCount:   len(skillFiles) + len(cmdFiles) + len(agentFiles),
+		SkillsCount:   len(skillFiles),
 		CommandsCount: len(cmdFiles),
 		AgentsCount:   len(agentFiles),
 		HasMCP:        len(mcpFiles) > 0,
@@ -1432,6 +1436,8 @@ func (ds DiscoveredSkill) skillEntry() ClaudeSkillEntry {
 		HasScripts:             len(scripts) > 0,
 		Scripts:                scripts,
 		Pinned:                 ds.Pinned,
+		CustomMode:             ds.CustomMode,
+		ContextMode:            ds.ContextMode,
 		SkillFile:              ds.Path,
 		SkillDir:               ds.Dir,
 	}
@@ -1900,6 +1906,43 @@ func AttachClaudeDirectivesSyncToResult(res ToolResult, syncMode, hash, primaryR
 func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
 	plugins := ScanClaudePlugins(s.AllowedRoots)
 	_, discovered, _ := discoverSkillsWithPlugins(s, plugins)
+	type plugCounts struct {
+		skills   int
+		commands int
+		agents   int
+	}
+	countsByPlugin := make(map[string]*plugCounts, len(plugins))
+	for _, ds := range discovered {
+		if ds.Disabled || ds.Plugin == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(ds.Plugin))
+		c := countsByPlugin[key]
+		if c == nil {
+			c = &plugCounts{}
+			countsByPlugin[key] = c
+		}
+		switch ds.Kind {
+		case "command":
+			c.commands++
+		case "agent":
+			c.agents++
+		default:
+			c.skills++
+		}
+	}
+	for i := range plugins {
+		key := strings.ToLower(strings.TrimSpace(plugins[i].Name))
+		if c := countsByPlugin[key]; c != nil {
+			plugins[i].SkillsCount = c.skills
+			plugins[i].CommandsCount = c.commands
+			plugins[i].AgentsCount = c.agents
+		} else {
+			plugins[i].SkillsCount = 0
+			plugins[i].CommandsCount = 0
+			plugins[i].AgentsCount = 0
+		}
+	}
 	return ClaudeEnvSnapshot{
 		PrimaryWorkspaceRoot: PrimaryWorkspaceRoot(s),
 		WorkspaceRoots:       append([]string(nil), s.AllowedRoots...),

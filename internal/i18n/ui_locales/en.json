@@ -610,5 +610,17 @@
   "claude_env 中默认折叠为名称，AI 可通过 skill_hub 搜索或按需加载": "Folded to name only in claude_env; AI can search/load on demand via skill_hub",
   "claude_env 中仅展示首行摘要": "Shows 1-line summary only in claude_env",
   "不注入模型上下文，仅手动点名调用": "Excluded from model context (manual invocation only)",
-  "claude_env 中常驻展示完整触发描述": "Full trigger description always visible in claude_env"
+  "claude_env 中常驻展示完整触发描述": "Full trigger description always visible in claude_env",
+  "禁用": "Off",
+  "手动": "Manual",
+  "折叠": "Fold",
+  "展开": "Full",
+  "摘要": "Summary",
+  "常驻展开 ({0})": "Expanded ({0})",
+  "仅手动": "Manual",
+  "仅手动 ({0})": "Manual ({0})",
+  "自定义 ↺": "Custom ↺",
+  "已手动指定该技能模式，点击恢复默认策略": "Custom mode set for this skill; click to restore default policy",
+  "已恢复该技能默认上下文策略": "Restored default context mode for skill",
+  "拖动或点击切换技能模式：禁用 / 仅手动调用 / 默认折叠 / 常驻展开": "Drag or click to set skill mode: Disabled / Manual Only / Folded / Expanded"
 }

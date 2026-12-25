@@ -22,7 +22,7 @@ import (
 )
 
 // Version is the cc-bridge-mcp release version.
-const Version = "0.4.2"
+const Version = "0.4.3"
 
 var (
 	privatePathSegmentRe = regexp.MustCompile(`(?i)^(?:\.env(?:\..*)?|\.mcp-(?:audit|artifacts|logs))$`)
@@ -273,6 +273,7 @@ type ConfigState struct {
 	DisabledSkills          []string
 	PinnedSkills            []string
 	PluginSkillsMode        string
+	SkillModes              map[string]string
 	DisabledSessionEngines  []string
 	Host                    string
 	McpPath                 string
@@ -978,6 +979,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 			DisabledSkills:          parseCSV(merged["DISABLED_SKILLS"], false, 0),
 			PinnedSkills:            parseCSV(merged["PINNED_SKILLS"], false, 0),
 			PluginSkillsMode:        NormalizePluginSkillsMode(merged["PLUGIN_SKILLS_MODE"]),
+			SkillModes:              parseSkillModesCSV(merged["SKILL_MODES"]),
 			DisabledSessionEngines:  parseCSV(merged["DISABLED_SESSION_ENGINES"], true, 0),
 			Host:                    host,
 			McpPath:                 mcpPath,
@@ -1059,6 +1061,77 @@ func NormalizePluginSkillsMode(raw string) string {
 	}
 }
 
+// NormalizeSkillContextModeOverride 将单技能显式上下文模式覆盖规范化为 "expanded"、"folded" 或 "manual-only"；无效或空值返回 ""。
+func NormalizeSkillContextModeOverride(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "expanded", "full", "always":
+		return "expanded"
+	case "folded", "deferred", "name-only":
+		return "folded"
+	case "manual-only", "manual", "user-invocable-only":
+		return "manual-only"
+	default:
+		return ""
+	}
+}
+
+// NormalizeSkillModesMap 规范化并复制单技能上下文模式覆盖映射，返回非 nil 的 map。
+func NormalizeSkillModesMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for rawKey, rawMode := range in {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if key == "" || strings.ContainsAny(key, ",\r\n") {
+			continue
+		}
+		if mode := NormalizeSkillContextModeOverride(rawMode); mode != "" {
+			out[key] = mode
+		}
+	}
+	return out
+}
+
+func parseSkillModesCSV(raw string) map[string]string {
+	out := make(map[string]string)
+	if strings.TrimSpace(raw) == "" {
+		return out
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		eq := strings.LastIndexByte(entry, '=')
+		if eq <= 0 || eq >= len(entry)-1 {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(entry[:eq]))
+		if key == "" || strings.ContainsAny(key, ",\r\n") {
+			continue
+		}
+		if mode := NormalizeSkillContextModeOverride(entry[eq+1:]); mode != "" {
+			out[key] = mode
+		}
+	}
+	return out
+}
+
+func formatSkillModesCSV(m map[string]string) string {
+	norm := NormalizeSkillModesMap(m)
+	if len(norm) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(norm))
+	for k := range norm {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+norm[k])
+	}
+	return strings.Join(parts, ",")
+}
+
 // State returns a snapshot copy of the current ConfigState.
 func (rc *RuntimeConfig) State() ConfigState {
 	rc.mu.RLock()
@@ -1073,6 +1146,7 @@ func (rc *RuntimeConfig) snapshotLocked() ConfigState {
 	cp.EnabledSkills = append([]string(nil), rc.state.EnabledSkills...)
 	cp.DisabledSkills = append([]string(nil), rc.state.DisabledSkills...)
 	cp.PinnedSkills = append([]string(nil), rc.state.PinnedSkills...)
+	cp.SkillModes = maps.Clone(rc.state.SkillModes)
 	cp.DisabledSessionEngines = append([]string(nil), rc.state.DisabledSessionEngines...)
 	cp.PlanModeWhitelist = append([]string(nil), rc.state.PlanModeWhitelist...)
 	return cp
@@ -1232,6 +1306,7 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.DisabledSkills = parseCSV(pickVal("DISABLED_SKILLS"), false, 0)
 	rc.state.PinnedSkills = parseCSV(pickVal("PINNED_SKILLS"), false, 0)
 	rc.state.PluginSkillsMode = NormalizePluginSkillsMode(pickVal("PLUGIN_SKILLS_MODE"))
+	rc.state.SkillModes = parseSkillModesCSV(pickVal("SKILL_MODES"))
 	rc.state.DisabledSessionEngines = parseCSV(pickVal("DISABLED_SESSION_ENGINES"), true, 0)
 	if sk := strings.TrimSpace(pickVal("SECRET_KEY")); sk != "" {
 		rc.state.SecretKey = sk
@@ -1812,6 +1887,11 @@ func (rc *RuntimeConfig) persistLocked(s ConfigState) error {
 		existing["PLUGIN_SKILLS_MODE"] = pluginMode
 	} else if _, has := existing["PLUGIN_SKILLS_MODE"]; has {
 		existing["PLUGIN_SKILLS_MODE"] = "deferred"
+	}
+	if formatted := formatSkillModesCSV(s.SkillModes); formatted != "" {
+		existing["SKILL_MODES"] = formatted
+	} else {
+		delete(existing, "SKILL_MODES")
 	}
 	if s.CustomIconPath != "" {
 		existing["LOCAL_MCP_CUSTOM_ICON"] = s.CustomIconPath

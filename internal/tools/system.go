@@ -1050,6 +1050,9 @@ func buildSystemTools(
 						return core.ErrorResult(fmt.Errorf("name is required for action=read"))
 					}
 					for _, sk := range skills {
+						if sk.Kind == "agent" {
+							continue
+						}
 						if strings.EqualFold(sk.Name, target) || strings.EqualFold(sk.ConfigKey, target) {
 							// includeDisabled 仅控制目录展示，不授予读取已禁用技能的权限。
 							if sk.Disabled || sk.OverrideMode == "off" {
@@ -1075,8 +1078,13 @@ func buildSystemTools(
 				query := strings.ToLower(strings.TrimSpace(strArg(args, "query")))
 				sourceFilter := strings.ToLower(strings.TrimSpace(strArg(args, "source")))
 				filtered := make([]core.DiscoveredSkill, 0, len(skills))
+				nonAgentSourceCounts := make(map[string]int, len(sources))
 				for _, sk := range skills {
-					if !includeDisabled && (sk.Disabled || sk.ContextMode == "manual-only" || sk.Kind == "agent") {
+					if sk.Kind == "agent" {
+						continue
+					}
+					nonAgentSourceCounts[sk.Source]++
+					if !includeDisabled && (sk.Disabled || sk.ContextMode == "manual-only") {
 						continue
 					}
 					if sourceFilter != "" && strings.ToLower(sk.Source) != sourceFilter {
@@ -1110,13 +1118,20 @@ func buildSystemTools(
 					}
 					filtered = append(filtered, sk)
 				}
+				nonAgentSources := make([]core.SkillCandidateDir, 0, len(sources))
+				for _, sc := range sources {
+					if cnt := nonAgentSourceCounts[sc.ID]; cnt > 0 {
+						sc.Count = cnt
+						nonAgentSources = append(nonAgentSources, sc)
+					}
+				}
 				outPayload := map[string]any{
 					"ok":                   true,
 					"primaryWorkspaceRoot": core.PrimaryWorkspaceRoot(s),
 					"primarySkillDir":      primaryDir,
 					"total":                len(filtered),
 					"skills":               filtered,
-					"sources":              sources,
+					"sources":              nonAgentSources,
 				}
 				if _, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s); directivesText != "" {
 					cut, trunc := core.TruncateUTF8Bytes(directivesText, 16000)

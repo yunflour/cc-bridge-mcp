@@ -116,7 +116,7 @@ func buildClaudeBridgeTools(
 				}
 
 				isFoldablePluginSkill := func(sk core.ClaudeSkillEntry) bool {
-					return isPluginBundledSkill(sk) && !sk.Pinned
+					return isPluginBundledSkill(sk) && !sk.Pinned && sk.CustomMode != "expanded"
 				}
 
 				skillsOut := make([]core.ClaudeSkillEntry, 0, len(snap.Skills))
@@ -132,29 +132,52 @@ func buildClaudeBridgeTools(
 				}
 
 				for _, sk := range snap.Skills {
-					// Claude Code parity: disable-model-invocation / user-invocable-only entries stay out of model context (0 tokens)
-					if sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only" {
-						manualOnlyCount++
-						continue
-					}
-					isPinned := sk.Pinned
-					if sk.OverrideMode == "name-only" && !isPinned {
-						addDeferredSkill(sk)
-						continue
-					}
-					if isPluginBundledSkill(sk) && !isPinned {
+					// 单技能显式模式覆盖优先级最高；未覆盖时按 frontmatter / skillOverrides / 置顶与全局插件策略计算。
+					var effMode string
+					switch {
+					case sk.CustomMode != "":
+						effMode = sk.CustomMode
+					case sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only":
+						effMode = "manual-only"
+					case !sk.Pinned && sk.OverrideMode == "name-only":
+						effMode = "folded"
+					case isPluginBundledSkill(sk) && !sk.Pinned:
 						switch pluginSkillsMode {
 						case "summary":
-							sk.Description = compactSkillSummary(sk.Description, 180)
-							skillsOut = append(skillsOut, sk)
+							effMode = "summary"
 						case "full":
-							skillsOut = append(skillsOut, sk)
-						default: // "deferred": fold plugin-bundled skills by default, grouped by plugin
-							addDeferredSkill(sk)
+							effMode = "expanded"
+						default:
+							effMode = "folded"
 						}
-						continue
+					default:
+						effMode = "expanded"
 					}
-					skillsOut = append(skillsOut, sk)
+					switch effMode {
+					case "manual-only":
+						manualOnlyCount++
+					case "folded":
+						addDeferredSkill(sk)
+					case "summary":
+						sk.Description = compactSkillSummary(sk.Description, 180)
+						skillsOut = append(skillsOut, sk)
+					default:
+						skillsOut = append(skillsOut, sk)
+					}
+				}
+
+				agentsOut := make([]core.ClaudeAgentEntry, 0, len(snap.Agents))
+				var deferredAgents []string
+				manualOnlyAgentsCount := 0
+				for _, ag := range snap.Agents {
+					switch ag.ContextMode {
+					case "manual-only":
+						manualOnlyAgentsCount++
+					case "folded":
+						deferredAgents = append(deferredAgents, ag.Name)
+					default:
+						agentsOut = append(agentsOut, ag)
+					}
 				}
 
 				hooksSummary := core.SummarizeClaudeToolHooks(s)
@@ -179,11 +202,21 @@ func buildClaudeBridgeTools(
 					"plugins":            snap.Plugins,
 					"skillsCount":        len(skillsOut),
 					"skills":             skillsOut,
-					"agentsCount":        len(snap.Agents),
-					"agents":             snap.Agents,
+					"agentsCount":        len(agentsOut),
+					"agents":             agentsOut,
 					"upstreamMcpServers": mcpCatalog,
 					"dynamicRoutingRule": "Claude Code native parity: (1) Treat activeUserDirectives / promptDocuments (CLAUDE.md & rules) as top-priority environment constraints; any local edits to CLAUDE.md are pushed automatically on the next tool call. (2) User/workspace Skills & Commands carry full trigger descriptions while plugin-bundled skills fold into plugin-grouped deferredPluginSkills by default (and any skillOverrides='name-only' entries fold into deferredSkills)—call skill_hub(action='search', query=...) to search folded skills by keyword (SkillSearch parity), or skill_hub(action='load', skill_name='...' or 'plugin:skill') to read any SKILL.md and sub_file='references/...'. (3) Prefer batch_run(parallel=true) when reading multiple workspace files or running concurrent upstream Sub-MCP searches (e.g. exa + parallel). (4) PreToolUse/PostToolUse hooks execute automatically; use session_id or background=true on run_shell/external_shell for stateful shells & long jobs.",
 					"permissionPolicy":   "Operations strictly inside workspaceRoots execute automatically without confirmation. Any path, command, or sub-MCP argument outside workspaceRoots MUST use external_fs, external_shell, external_sub_mcp, or workspace_switch so Google Gemini's chat UI natively prompts the user for approval.",
+				}
+				if len(deferredAgents) > 0 {
+					sort.Slice(deferredAgents, func(i, j int) bool {
+						return strings.ToLower(deferredAgents[i]) < strings.ToLower(deferredAgents[j])
+					})
+					out["deferredAgentsCount"] = len(deferredAgents)
+					out["deferredAgents"] = deferredAgents
+				}
+				if manualOnlyAgentsCount > 0 {
+					out["manualOnlyAgentsCount"] = manualOnlyAgentsCount
 				}
 				if len(pending) > 0 {
 					out["connectingMcpServers"] = pending
@@ -298,7 +331,7 @@ func buildClaudeBridgeTools(
 
 					// Step C: Last-resort elastic trimming for unpinned non-plugin external catalog skills.
 					isElasticCatalog := func(sk core.ClaudeSkillEntry) bool {
-						return sk.Scope == "catalog" && sk.Kind != "command" && !sk.Pinned
+						return sk.Scope == "catalog" && sk.Kind != "command" && !sk.Pinned && sk.CustomMode != "expanded"
 					}
 					for _, capBytes := range []int{180, 80} {
 						if payloadLen() <= targetMaxBytes {
@@ -421,7 +454,7 @@ func buildClaudeBridgeTools(
                     var hits []match
                     for i := range allSkills {
                         sk := &allSkills[i]
-                        if !includeManual && (sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only") {
+                        if !includeManual && sk.ContextMode == "manual-only" {
                             continue
                         }
                         plug := extractSkillPluginName(*sk)
@@ -434,6 +467,9 @@ func buildClaudeBridgeTools(
                     }
                     for i := range allAgents {
                         ag := &allAgents[i]
+                        if !includeManual && ag.ContextMode == "manual-only" {
+                            continue
+                        }
                         plug := agentPluginName(*ag)
                         if plugFilterLow != "" && !strings.EqualFold(plug, plugFilterLow) {
                             continue
@@ -476,7 +512,7 @@ func buildClaudeBridgeTools(
 					allSkills, allAgents := core.ScanClaudeSkillsAndAgents(s)
 					skills := make([]core.ClaudeSkillEntry, 0, len(allSkills))
 					for _, sk := range allSkills {
-						if !includeManual && (sk.DisableModelInvocation || sk.OverrideMode == "user-invocable-only") {
+						if !includeManual && sk.ContextMode == "manual-only" {
 							continue
 						}
 						plug := extractSkillPluginName(sk)
@@ -490,6 +526,9 @@ func buildClaudeBridgeTools(
 					}
 					agents := make([]core.ClaudeAgentEntry, 0, len(allAgents))
 					for _, ag := range allAgents {
+						if !includeManual && ag.ContextMode == "manual-only" {
+							continue
+						}
 						plug := agentPluginName(ag)
                         if plugFilterLow != "" && !strings.EqualFold(plug, plugFilterLow) {
                             continue

@@ -531,6 +531,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"disabledSkills":   s.DisabledSkills,
 			"pinnedSkills":     s.PinnedSkills,
 			"pluginSkillsMode": core.NormalizePluginSkillsMode(s.PluginSkillsMode),
+			"skillModes":       nonNilSkillModes(s.SkillModes),
 			"fileShares":     u.shares.List(),
 			"guidePath":      s.GuideFilePath,
 			"guideContent":   guideContent,
@@ -1035,10 +1036,11 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 
 	case r.Method == http.MethodPost && p == "/api/ui/admin/skills":
 		var req struct {
-			EnabledSkills    []string `json:"enabledSkills"`
-			DisabledSkills   []string `json:"disabledSkills"`
-			PinnedSkills     []string `json:"pinnedSkills"`
-			PluginSkillsMode *string  `json:"pluginSkillsMode"`
+			EnabledSkills    []string          `json:"enabledSkills"`
+			DisabledSkills   []string          `json:"disabledSkills"`
+			PinnedSkills     []string          `json:"pinnedSkills"`
+			PluginSkillsMode *string           `json:"pluginSkillsMode"`
+			SkillModes       map[string]string `json:"skillModes"`
 		}
 		if err := readJSONBody(r, &req); err != nil {
 			core.SendJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()}, nil)
@@ -1099,6 +1101,9 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			if req.PluginSkillsMode != nil {
 				st.PluginSkillsMode = core.NormalizePluginSkillsMode(*req.PluginSkillsMode)
 			}
+			if req.SkillModes != nil {
+				st.SkillModes = core.NormalizeSkillModesMap(req.SkillModes)
+			}
 		}); err != nil {
 			core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": t("api.err.save_env_failed", err.Error())}, nil)
 			return
@@ -1115,6 +1120,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"disabledSkills":   nextState.DisabledSkills,
 			"pinnedSkills":     nextState.PinnedSkills,
 			"pluginSkillsMode": core.NormalizePluginSkillsMode(nextState.PluginSkillsMode),
+			"skillModes":       nonNilSkillModes(nextState.SkillModes),
 			"skills":           skills,
 			"sources":          sources,
 			"savedAt":          time.Now().Format(time.RFC3339),
@@ -1136,6 +1142,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"disabledSkills":   s.DisabledSkills,
 			"pinnedSkills":     s.PinnedSkills,
 			"pluginSkillsMode": core.NormalizePluginSkillsMode(s.PluginSkillsMode),
+			"skillModes":       nonNilSkillModes(s.SkillModes),
 			"skills":           skills,
 			"sources":          sources,
 		}, nil)
@@ -1861,5 +1868,16 @@ func renderMCPOAuthCallbackHTML(serverName string, toolCount int, err error) str
 		`<button onclick="window.close()" style="background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 18px;font-size:13.5px;cursor:pointer">关闭窗口返回管理台</button>`+
 		`</div><script>try{if(window.opener){window.opener.postMessage(%s,'*');}}catch(_){}setTimeout(function(){try{window.close();}catch(_){}},1200);</script></body></html>`,
 		safeName, toolCount, string(jsBytes))
+}
+
+func nonNilSkillModes(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }
 

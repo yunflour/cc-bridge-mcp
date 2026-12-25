@@ -359,6 +359,77 @@ body{
 .switch[aria-checked="true"]{background:var(--ok)}
 .switch[aria-checked="true"]::after{transform:translateX(18px)}
 
+/* Multi-node Skill Context Depth Slider (Thinking-Effort style) */
+.depth-slider{
+  --ds-color:var(--text-3);--ds-ring:rgba(100,116,139,.18);
+  position:relative;width:188px;padding:4px 4px 3px;border-radius:var(--radius-sm);
+  background:var(--surface-2);border:1px solid var(--border);
+  user-select:none;-webkit-user-select:none;touch-action:none;cursor:pointer;flex:none;
+  transition:border-color .15s,box-shadow .15s,background .15s;
+}
+.depth-slider:hover{border-color:var(--border-strong);background:var(--surface)}
+.depth-slider:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.depth-slider.dragging{border-color:var(--ds-color);box-shadow:0 0 0 3px var(--ds-ring);background:var(--surface)}
+.depth-slider[data-mode="disabled"]{--ds-color:var(--text-3);--ds-ring:rgba(100,116,139,.18)}
+.depth-slider[data-mode="manual-only"]{--ds-color:var(--focus);--ds-ring:var(--ring)}
+.depth-slider[data-mode="folded"],.depth-slider[data-mode="summary"]{--ds-color:var(--warn);--ds-ring:var(--warn-bg)}
+.depth-slider[data-mode="expanded"]{--ds-color:var(--ok);--ds-ring:var(--ok-bg)}
+.depth-track-wrap{position:relative;height:18px;margin:0}
+.depth-rail{
+  position:absolute;left:12.5%;right:12.5%;top:50%;height:3px;transform:translateY(-50%);
+  border-radius:999px;background:var(--surface-3);overflow:hidden;
+}
+.depth-fill{
+  height:100%;width:0%;background:var(--ds-color);border-radius:999px;
+  transition:width .16s cubic-bezier(.2,.8,.2,1),background-color .16s;
+}
+.depth-slider[data-step="0"] .depth-fill{width:0%}
+.depth-slider[data-step="1"] .depth-fill{width:33.333%}
+.depth-slider[data-step="2"] .depth-fill{width:66.667%}
+.depth-slider[data-step="2.5"] .depth-fill{width:83.333%}
+.depth-slider[data-step="3"] .depth-fill{width:100%}
+.depth-nodes{
+  display:grid;grid-template-columns:repeat(4,1fr);height:100%;
+  align-items:center;justify-items:center;position:relative;z-index:1;
+}
+.depth-dot{
+  width:7px;height:7px;border-radius:50%;background:var(--surface);
+  border:1.75px solid var(--border-strong);
+  transition:background-color .15s,border-color .15s,transform .15s;
+}
+.depth-dot.lit{background:var(--ds-color);border-color:var(--ds-color)}
+.depth-thumb{
+  position:absolute;top:50%;left:12.5%;width:14px;height:14px;border-radius:50%;
+  background:var(--surface);border:2.5px solid var(--ds-color);
+  box-shadow:0 1px 3px rgba(0,0,0,.24);transform:translate(-50%,-50%);
+  z-index:2;pointer-events:none;
+  transition:left .16s cubic-bezier(.2,.8,.2,1),border-color .16s,transform .14s,box-shadow .14s;
+}
+.depth-slider[data-step="0"] .depth-thumb{left:12.5%}
+.depth-slider[data-step="1"] .depth-thumb{left:37.5%}
+.depth-slider[data-step="2"] .depth-thumb{left:62.5%}
+.depth-slider[data-step="2.5"] .depth-thumb{left:75%;border-style:dashed}
+.depth-slider[data-step="3"] .depth-thumb{left:87.5%}
+.depth-slider:hover .depth-thumb,.depth-slider.dragging .depth-thumb{
+  transform:translate(-50%,-50%) scale(1.14);
+  box-shadow:0 0 0 4px var(--ds-ring),0 1px 3px rgba(0,0,0,.24);
+}
+.depth-slider.dragging .depth-fill,.depth-slider.dragging .depth-thumb{
+  transition:width .06s linear,left .06s linear,border-color .12s,background-color .12s;
+}
+.depth-labels{
+  display:grid;grid-template-columns:repeat(4,1fr);text-align:center;
+  font-size:10.5px;line-height:1.15;color:var(--text-3);margin-top:1px;
+}
+.depth-lbl{padding:1px 0;white-space:nowrap;transition:color .14s}
+.depth-lbl.active{color:var(--ds-color);font-weight:600}
+.depth-slider[data-mode="disabled"] .depth-lbl.active{color:var(--text-2)}
+.tag-reset{
+  cursor:pointer;font-family:var(--mono);padding:1px 7px;line-height:1.4;
+  transition:background .12s,border-color .12s,color .12s;
+}
+.tag-reset:hover{border-color:var(--focus);background:var(--focus-soft)}
+
 /* Engines Grid */
 .engines-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(175px,1fr));gap:10px}
 .engine-item{
@@ -543,6 +614,7 @@ tr:hover td{background:var(--surface-2)}
   .endpoint-box{flex-wrap:wrap}
   .endpoint-text{flex:1 1 100%}
   .row{flex-wrap:wrap;gap:10px}
+  .depth-slider{width:168px}
 }
 </style>
 </head>
@@ -1179,7 +1251,9 @@ tr:hover td{background:var(--surface-2)}
               <div class="tabs" id="skillStatusTabs">
                 <button type="button" class="tab active" data-st="all" id="skillTabAll" onclick="setSkillStatusFilter('all')">全部</button>
                 <button type="button" class="tab" data-st="enabled" id="skillTabEnabled" onclick="setSkillStatusFilter('enabled')">已启用</button>
+                <button type="button" class="tab" data-st="expanded" id="skillTabExpanded" onclick="setSkillStatusFilter('expanded')">常驻展开</button>
                 <button type="button" class="tab" data-st="folded" id="skillTabFolded" onclick="setSkillStatusFilter('folded')">已折叠</button>
+                <button type="button" class="tab" data-st="manual" id="skillTabManual" onclick="setSkillStatusFilter('manual')">仅手动</button>
                 <button type="button" class="tab" data-st="pinned" id="skillTabPinned" onclick="setSkillStatusFilter('pinned')">已置顶</button>
                 <button type="button" class="tab" data-st="disabled" id="skillTabDisabled" onclick="setSkillStatusFilter('disabled')">已禁用</button>
               </div>
@@ -3404,11 +3478,44 @@ function skillConfigKey(s) {
   return name;
 }
 
-function isSkillEffectiveEnabled(s, enabledSet, disabledSet, autoEnable) {
-  if (s.overrideMode === 'off') return false;
+const SKILL_DEPTH_STEPS = ['disabled', 'manual-only', 'folded', 'expanded'];
+let skillSliderDrag = null;
+
+function normalizeSkillCustomMode(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (v === 'expanded' || v === 'full' || v === 'always') return 'expanded';
+  if (v === 'folded' || v === 'deferred' || v === 'name-only') return 'folded';
+  if (v === 'manual-only' || v === 'manual' || v === 'user-invocable-only') return 'manual-only';
+  return '';
+}
+
+function buildSkillModesMap(rawObj) {
+  const m = new Map();
+  if (!rawObj || typeof rawObj !== 'object') return m;
+  Object.keys(rawObj).forEach(k => {
+    const lk = String(k || '').trim().toLowerCase();
+    const mode = normalizeSkillCustomMode(rawObj[k]);
+    if (lk && mode) m.set(lk, mode);
+  });
+  return m;
+}
+
+function getSkillCustomMode(s, modesMap) {
+  if (!s) return '';
+  const cfgKey = skillConfigKey(s).toLowerCase();
+  const dispKey = String(s.name || '').toLowerCase();
+  if (modesMap && modesMap.size > 0) {
+    if (cfgKey && modesMap.has(cfgKey)) return modesMap.get(cfgKey);
+    if (dispKey && modesMap.has(dispKey)) return modesMap.get(dispKey);
+  }
+  return '';
+}
+
+function isSkillEffectiveEnabled(s, enabledSet, disabledSet, autoEnable, customMode) {
   const cfgKey = skillConfigKey(s).toLowerCase();
   const dispKey = String(s.name || '').toLowerCase();
   if ((cfgKey && disabledSet.has(cfgKey)) || (dispKey && disabledSet.has(dispKey))) return false;
+  if (s.overrideMode === 'off' && !customMode) return false;
   if ((cfgKey && enabledSet.has(cfgKey)) || (dispKey && enabledSet.has(dispKey))) return true;
   return autoEnable ? true : false;
 }
@@ -3419,16 +3526,155 @@ function isSkillEffectivePinned(s, pinnedSet) {
   return Boolean((cfgKey && pinnedSet.has(cfgKey)) || (dispKey && pinnedSet.has(dispKey)));
 }
 
-function computeSkillContextMode(s, isOn, isPin, pluginMode) {
-  if (!isOn || s.overrideMode === 'off') return 'disabled';
+function computeSkillDefaultContextMode(s, isPin, pluginMode) {
   if (s.disableModelInvocation || s.overrideMode === 'user-invocable-only') return 'manual-only';
-  if (s.overrideMode === 'name-only' && !isPin) return 'folded';
   const isPlugSkill = !!s.isPluginSkill || (String(s.source || '').startsWith('plugin-') && s.kind !== 'command' && s.kind !== 'agent');
-  if (isPlugSkill && !isPin) {
-    if (pluginMode === 'summary') return 'summary';
-    if (pluginMode !== 'full') return 'folded';
-  }
+  if (!isPin && (s.overrideMode === 'name-only' || (isPlugSkill && pluginMode === 'deferred'))) return 'folded';
+  if (!isPin && isPlugSkill && pluginMode === 'summary') return 'summary';
   return 'expanded';
+}
+
+function computeSkillContextMode(s, isOn, isPin, pluginMode, customMode) {
+  if (!isOn) return 'disabled';
+  if (customMode) return customMode;
+  return computeSkillDefaultContextMode(s, isPin, pluginMode);
+}
+
+function skillModeToStep(ctxMode) {
+  if (ctxMode === 'disabled') return '0';
+  if (ctxMode === 'manual-only') return '1';
+  if (ctxMode === 'folded') return '2';
+  if (ctxMode === 'summary') return '2.5';
+  return '3';
+}
+
+function skillModeAriaText(ctxMode) {
+  if (ctxMode === 'disabled') return t('已禁用');
+  if (ctxMode === 'manual-only') return t('仅手动调用');
+  if (ctxMode === 'folded') return t('默认折叠');
+  if (ctxMode === 'summary') return t('单行摘要');
+  return t('常驻展开');
+}
+
+function renderSkillDepthSlider(idx, ctxMode) {
+  const stepStr = skillModeToStep(ctxMode);
+  const stepNum = parseFloat(stepStr);
+  const labels = [t('禁用'), t('手动'), t('折叠'), t('展开')];
+  let dotsHtml = '';
+  let lblsHtml = '';
+  for (let i = 0; i < 4; i++) {
+    dotsHtml += '<span class="depth-dot' + (i <= stepNum ? ' lit' : '') + '"></span>';
+    const isActive = (stepStr === '2.5') ? (i === 2) : (i === stepNum);
+    lblsHtml += '<span class="depth-lbl' + (isActive ? ' active' : '') + '">' + esc(labels[i]) + '</span>';
+  }
+  const titleHint = t('拖动或点击切换技能模式：禁用 / 仅手动调用 / 默认折叠 / 常驻展开');
+  return '<div class="depth-slider" role="slider" tabindex="0"' +
+    ' data-idx="' + idx + '"' +
+    ' data-mode="' + esc(ctxMode) + '"' +
+    ' data-step="' + esc(stepStr) + '"' +
+    ' aria-valuemin="0" aria-valuemax="3"' +
+    ' aria-valuenow="' + esc(stepStr) + '"' +
+    ' aria-valuetext="' + esc(skillModeAriaText(ctxMode)) + '"' +
+    ' aria-label="' + esc(titleHint) + '"' +
+    ' title="' + esc(titleHint) + '">' +
+      '<div class="depth-track-wrap">' +
+        '<div class="depth-rail"><div class="depth-fill"></div></div>' +
+        '<div class="depth-nodes">' + dotsHtml + '</div>' +
+        '<div class="depth-thumb"></div>' +
+      '</div>' +
+      '<div class="depth-labels">' + lblsHtml + '</div>' +
+    '</div>';
+}
+
+function applySliderVisualStep(sliderEl, stepIdx) {
+  const mode = SKILL_DEPTH_STEPS[stepIdx] || 'disabled';
+  sliderEl.dataset.step = String(stepIdx);
+  sliderEl.dataset.mode = mode;
+  sliderEl.setAttribute('aria-valuenow', String(stepIdx));
+  sliderEl.setAttribute('aria-valuetext', skillModeAriaText(mode));
+  const dots = sliderEl.querySelectorAll('.depth-dot');
+  for (let i = 0; i < dots.length; i++) {
+    dots[i].classList.toggle('lit', i <= stepIdx);
+  }
+  const lbls = sliderEl.querySelectorAll('.depth-lbl');
+  for (let i = 0; i < lbls.length; i++) {
+    lbls[i].classList.toggle('active', i === stepIdx);
+  }
+}
+
+function stepFromSliderClientX(sliderEl, clientX) {
+  const rect = sliderEl.getBoundingClientRect();
+  if (!rect || rect.width <= 0) return 0;
+  const ratio = (clientX - rect.left) / rect.width;
+  return Math.max(0, Math.min(3, Math.floor(ratio * 4)));
+}
+
+function bindSkillSliderEvents() {
+  const listEl = document.getElementById('skillsList');
+  if (!listEl || listEl.dataset.sliderBound === '1') return;
+  listEl.dataset.sliderBound = '1';
+  listEl.addEventListener('pointerdown', (e) => {
+    const slider = e.target && e.target.closest ? e.target.closest('.depth-slider') : null;
+    if (!slider) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const idx = parseInt(slider.dataset.idx, 10);
+    if (isNaN(idx)) return;
+    const step = stepFromSliderClientX(slider, e.clientX);
+    skillSliderDrag = { slider, idx, pointerId: e.pointerId, step };
+    slider.classList.add('dragging');
+    try { slider.setPointerCapture(e.pointerId); } catch (_) {}
+    applySliderVisualStep(slider, step);
+  });
+  listEl.addEventListener('pointermove', (e) => {
+    if (!skillSliderDrag || e.pointerId !== skillSliderDrag.pointerId) return;
+    const nextStep = stepFromSliderClientX(skillSliderDrag.slider, e.clientX);
+    if (nextStep !== skillSliderDrag.step) {
+      skillSliderDrag.step = nextStep;
+      applySliderVisualStep(skillSliderDrag.slider, nextStep);
+    }
+  });
+  const finishDrag = (e, cancelled) => {
+    if (!skillSliderDrag || e.pointerId !== skillSliderDrag.pointerId) return;
+    const drag = skillSliderDrag;
+    skillSliderDrag = null;
+    drag.slider.classList.remove('dragging');
+    try {
+      if (drag.slider.hasPointerCapture && drag.slider.hasPointerCapture(e.pointerId)) {
+        drag.slider.releasePointerCapture(e.pointerId);
+      }
+    } catch (_) {}
+    if (cancelled) {
+      renderSkills();
+      return;
+    }
+    const mode = SKILL_DEPTH_STEPS[drag.step] || 'disabled';
+    setSkillModeByIdx(drag.idx, mode);
+  };
+  listEl.addEventListener('pointerup', (e) => finishDrag(e, false));
+  listEl.addEventListener('pointercancel', (e) => finishDrag(e, true));
+  listEl.addEventListener('keydown', (e) => {
+    const slider = e.target && e.target.closest ? e.target.closest('.depth-slider') : null;
+    if (!slider) return;
+    const idx = parseInt(slider.dataset.idx, 10);
+    if (isNaN(idx)) return;
+    const curStep = parseFloat(slider.dataset.step || '0');
+    let nextStep = null;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+      nextStep = (curStep === 2.5) ? 2 : Math.max(0, Math.round(curStep) - 1);
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+      nextStep = (curStep === 2.5) ? 3 : Math.min(3, Math.round(curStep) + 1);
+    } else if (e.key === 'Home') {
+      nextStep = 0;
+    } else if (e.key === 'End') {
+      nextStep = 3;
+    }
+    if (nextStep === null) return;
+    e.preventDefault();
+    setSkillModeByIdx(idx, SKILL_DEPTH_STEPS[nextStep]);
+    const refreshed = listEl.querySelector('.depth-slider[data-idx="' + idx + '"]');
+    if (refreshed) refreshed.focus();
+  });
 }
 
 function setPluginSkillsMode(mode) {
@@ -3441,6 +3687,7 @@ function setPluginSkillsMode(mode) {
 function renderSkills() {
   const d = state.data;
   if (!d) return;
+  bindSkillSliderEvents();
   const all = Array.isArray(d.skills) ? d.skills : [];
   const sources = Array.isArray(d.skillSources) ? d.skillSources : [];
   const pluginMode = d.pluginSkillsMode || 'deferred';
@@ -3454,16 +3701,21 @@ function renderSkills() {
   const enabled = new Set((d.enabledSkills || []).map(x => String(x).toLowerCase()));
   const disabled = new Set((d.disabledSkills || []).map(x => String(x).toLowerCase()));
   const pinned = new Set((d.pinnedSkills || []).map(x => String(x).toLowerCase()));
+  const modesMap = buildSkillModesMap(d.skillModes);
   const autoEnable = !!d.permissions?.autoEnableSkills;
 
-  let enabledCnt = 0, pinnedCnt = 0, disabledCnt = 0, foldedCnt = 0;
+  let enabledCnt = 0, pinnedCnt = 0, disabledCnt = 0, expandedCnt = 0, foldedCnt = 0, manualCnt = 0;
   all.forEach(s => {
-    const effOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable);
+    const customMode = getSkillCustomMode(s, modesMap);
+    const effOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable, customMode);
     const isPin = isSkillEffectivePinned(s, pinned);
+    const ctxMode = computeSkillContextMode(s, effOn, isPin, pluginMode, customMode);
     if (effOn) enabledCnt++;
     else disabledCnt++;
     if (isPin) pinnedCnt++;
-    if (computeSkillContextMode(s, effOn, isPin, pluginMode) === 'folded') foldedCnt++;
+    if (ctxMode === 'expanded') expandedCnt++;
+    else if (ctxMode === 'folded') foldedCnt++;
+    else if (ctxMode === 'manual-only') manualCnt++;
   });
 
   document.getElementById('navSkillCount').textContent = enabledCnt > 0 ? (enabledCnt + '/' + all.length) : String(all.length);
@@ -3481,12 +3733,16 @@ function renderSkills() {
 
   const tAll = document.getElementById('skillTabAll');
   const tEn = document.getElementById('skillTabEnabled');
+  const tExp = document.getElementById('skillTabExpanded');
   const tFold = document.getElementById('skillTabFolded');
+  const tMan = document.getElementById('skillTabManual');
   const tPin = document.getElementById('skillTabPinned');
   const tDis = document.getElementById('skillTabDisabled');
   if (tAll) tAll.textContent = t('全部 ({0})', all.length);
   if (tEn) tEn.textContent = t('已启用 ({0})', enabledCnt);
+  if (tExp) tExp.textContent = t('常驻展开 ({0})', expandedCnt);
   if (tFold) tFold.textContent = t('已折叠 ({0})', foldedCnt);
+  if (tMan) tMan.textContent = t('仅手动 ({0})', manualCnt);
   if (tPin) tPin.textContent = t('已置顶 ({0})', pinnedCnt);
   if (tDis) tDis.textContent = t('已禁用 ({0})', disabledCnt);
   const disAllBtn = document.getElementById('skillDisableAllBtn');
@@ -3516,12 +3772,15 @@ function renderSkills() {
 
   const q = (document.getElementById('skillSearch')?.value || '').trim().toLowerCase();
   const rows = all.map((s, idx) => ({ s, idx })).filter(({ s }) => {
-    const isOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable);
+    const customMode = getSkillCustomMode(s, modesMap);
+    const isOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable, customMode);
     const isPin = isSkillEffectivePinned(s, pinned);
-    const ctxMode = computeSkillContextMode(s, isOn, isPin, pluginMode);
+    const ctxMode = computeSkillContextMode(s, isOn, isPin, pluginMode, customMode);
     if (skillState.status === 'enabled' && !isOn) return false;
     if (skillState.status === 'disabled' && isOn) return false;
+    if (skillState.status === 'expanded' && ctxMode !== 'expanded') return false;
     if (skillState.status === 'folded' && ctxMode !== 'folded') return false;
+    if (skillState.status === 'manual' && ctxMode !== 'manual-only') return false;
     if (skillState.status === 'pinned' && !isPin) return false;
     if (skillState.source !== 'all' && String(s.source || '') !== skillState.source) return false;
     if (q) {
@@ -3542,26 +3801,32 @@ function renderSkills() {
   }
   document.getElementById('skillsList').innerHTML = rows.map(({ s, idx }) => {
     const name = String(s.name || '');
-    const isOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable);
+    const customMode = getSkillCustomMode(s, modesMap);
+    const isOn = isSkillEffectiveEnabled(s, enabled, disabled, autoEnable, customMode);
     const isPin = isSkillEffectivePinned(s, pinned);
-    const ctxMode = computeSkillContextMode(s, isOn, isPin, pluginMode);
+    const ctxMode = computeSkillContextMode(s, isOn, isPin, pluginMode, customMode);
     let ctxTag = '';
-    if (ctxMode === 'folded') {
+    if (!isOn) {
+      ctxTag = '<span class="tag">' + esc(t('已禁用')) + '</span>';
+    } else if (ctxMode === 'folded') {
       ctxTag = '<span class="tag warn" title="' + esc(t('claude_env 中默认折叠为名称，AI 可通过 skill_hub 搜索或按需加载')) + '">' + esc(t('默认折叠')) + '</span>';
     } else if (ctxMode === 'summary') {
       ctxTag = '<span class="tag" title="' + esc(t('claude_env 中仅展示首行摘要')) + '">' + esc(t('单行摘要')) + '</span>';
     } else if (ctxMode === 'manual-only') {
-      ctxTag = '<span class="tag" title="' + esc(t('不注入模型上下文，仅手动点名调用')) + '">' + esc(t('仅手动调用')) + '</span>';
+      ctxTag = '<span class="tag rec" title="' + esc(t('不注入模型上下文，仅手动点名调用')) + '">' + esc(t('仅手动调用')) + '</span>';
     } else if (ctxMode === 'expanded') {
       ctxTag = '<span class="tag ok" title="' + esc(t('claude_env 中常驻展示完整触发描述')) + '">' + esc(t('常驻展开')) + '</span>';
     }
+    const customTag = (isOn && customMode)
+      ? '<button type="button" class="tag rec tag-reset" onclick="resetSkillModeByIdx(' + idx + ')" title="' + esc(t('已手动指定该技能模式，点击恢复默认策略')) + '">' + esc(t('自定义 ↺')) + '</button>'
+      : '';
     return '<div class="row" style="' + (!isOn ? 'opacity:0.75' : '') + '">' +
       '<div style="min-width:0;flex:1">' +
         '<div class="row-title">' +
           '<span class="mono" title="' + esc(s.path || '') + '">' + esc(name) + '</span>' +
           (s.source ? '<span class="tag">' + esc(s.source) + '</span>' : '') +
-          (isOn ? '<span class="tag ok">' + esc(t('已启用')) + '</span>' : '<span class="tag">' + esc(t('已禁用')) + '</span>') +
           ctxTag +
+          customTag +
           (isPin ? '<span class="tag ok">' + esc(t('已置顶')) + '</span>' : '') +
         '</div>' +
         '<div class="row-desc" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden" title="' + esc(s.description || s.path || '') + '">' + esc(s.description || s.path || '') + '</div>' +
@@ -3570,7 +3835,7 @@ function renderSkills() {
         '<button type="button" class="btn sm" onclick="openSkillPreview(' + idx + ')">' + esc(t('预览')) + '</button>' +
         '<button type="button" class="btn sm" onclick="openSkillDirByIdx(' + idx + ')" title="' + esc(t('在系统文件管理器中打开')) + '">' + esc(t('目录')) + '</button>' +
         '<button type="button" class="btn sm' + (isPin ? ' primary' : '') + '" onclick="toggleSkillPinByIdx(' + idx + ')">' + esc(isPin ? t('取消置顶') : t('置顶')) + '</button>' +
-        '<button type="button" class="switch" role="switch" aria-checked="' + (isOn ? 'true' : 'false') + '" onclick="toggleSkillEnableByIdx(' + idx + ')"></button>' +
+        renderSkillDepthSlider(idx, ctxMode) +
       '</div>' +
     '</div>';
   }).join('');
@@ -3596,6 +3861,7 @@ async function rescanSkills() {
       if (Array.isArray(res.disabledSkills)) state.data.disabledSkills = res.disabledSkills;
       if (Array.isArray(res.pinnedSkills)) state.data.pinnedSkills = res.pinnedSkills;
       if (res.pluginSkillsMode) state.data.pluginSkillsMode = res.pluginSkillsMode;
+      if (res.skillModes && typeof res.skillModes === 'object') state.data.skillModes = res.skillModes;
       renderSkills();
       toast(t('扫描完成，共发现 {0} 项本机 Skills', (res.skills || []).length));
     }
@@ -3666,7 +3932,8 @@ function scheduleSkillSave(toastMsg) {
           enabledSkills: state.data?.enabledSkills || [],
           disabledSkills: state.data?.disabledSkills || [],
           pinnedSkills: state.data?.pinnedSkills || [],
-          pluginSkillsMode: state.data?.pluginSkillsMode || 'deferred'
+          pluginSkillsMode: state.data?.pluginSkillsMode || 'deferred',
+          skillModes: state.data?.skillModes || {}
         })
       });
       if (res && state.data) {
@@ -3674,6 +3941,7 @@ function scheduleSkillSave(toastMsg) {
         if (Array.isArray(res.disabledSkills)) state.data.disabledSkills = res.disabledSkills;
         if (Array.isArray(res.pinnedSkills)) state.data.pinnedSkills = res.pinnedSkills;
         if (res.pluginSkillsMode) state.data.pluginSkillsMode = res.pluginSkillsMode;
+        if (res.skillModes && typeof res.skillModes === 'object') state.data.skillModes = res.skillModes;
         if (Array.isArray(res.skills)) state.data.skills = res.skills;
         if (Array.isArray(res.sources)) state.data.skillSources = res.sources;
         renderSkills();
@@ -3686,7 +3954,7 @@ function scheduleSkillSave(toastMsg) {
   }, 180);
 }
 
-function toggleSkillEnableByIdx(idx) {
+function setSkillModeByIdx(idx, targetMode) {
   const sk = skillState.list[idx];
   if (!sk || !state.data) return;
   const cfgName = skillConfigKey(sk);
@@ -3694,26 +3962,83 @@ function toggleSkillEnableByIdx(idx) {
   const dispKey = String(sk.name || '').toLowerCase();
   const claimedCfgKeys = new Set((state.data.skills || []).map(x => skillConfigKey(x).toLowerCase()).filter(Boolean));
   const autoEnable = !!state.data.permissions?.autoEnableSkills;
+  const pluginMode = state.data.pluginSkillsMode || 'deferred';
   const enMap = new Map((state.data.enabledSkills || []).map(x => [String(x).toLowerCase(), x]));
   const disMap = new Map((state.data.disabledSkills || []).map(x => [String(x).toLowerCase(), x]));
-  const wasOn = isSkillEffectiveEnabled(sk, new Set(enMap.keys()), new Set(disMap.keys()), autoEnable);
-  const nextOn = !wasOn;
+  const pinSet = new Set((state.data.pinnedSkills || []).map(x => String(x).toLowerCase()));
+  const modesMap = buildSkillModesMap(state.data.skillModes);
+
   enMap.delete(cfgKey);
   disMap.delete(cfgKey);
   if (dispKey && dispKey !== cfgKey && !claimedCfgKeys.has(dispKey)) {
     enMap.delete(dispKey);
     disMap.delete(dispKey);
+    modesMap.delete(dispKey);
   }
-  if (nextOn) {
+
+  if (targetMode === 'disabled') {
+    if (autoEnable) disMap.set(cfgKey, cfgName);
+    sk.disabled = true;
+  } else {
+    const normMode = normalizeSkillCustomMode(targetMode);
+    if (!normMode) return;
     enMap.set(cfgKey, cfgName);
-  } else if (autoEnable) {
-    disMap.set(cfgKey, cfgName);
+    sk.disabled = false;
+    const isPin = isSkillEffectivePinned(sk, pinSet);
+    const defMode = computeSkillDefaultContextMode(sk, isPin, pluginMode);
+    if (normMode === defMode && sk.overrideMode !== 'off') {
+      modesMap.delete(cfgKey);
+      sk.customMode = '';
+    } else {
+      modesMap.set(cfgKey, normMode);
+      sk.customMode = normMode;
+    }
   }
+
+  const nextModes = {};
+  modesMap.forEach((v, k) => { nextModes[k] = v; });
   state.data.enabledSkills = Array.from(enMap.values());
   state.data.disabledSkills = Array.from(disMap.values());
-  sk.disabled = !nextOn;
+  state.data.skillModes = nextModes;
   renderSkills();
   scheduleSkillSave();
+}
+
+function resetSkillModeByIdx(idx) {
+  const sk = skillState.list[idx];
+  if (!sk || !state.data) return;
+  const cfgKey = skillConfigKey(sk).toLowerCase();
+  const dispKey = String(sk.name || '').toLowerCase();
+  const claimedCfgKeys = new Set((state.data.skills || []).map(x => skillConfigKey(x).toLowerCase()).filter(Boolean));
+  const modesMap = buildSkillModesMap(state.data.skillModes);
+  modesMap.delete(cfgKey);
+  if (dispKey && dispKey !== cfgKey && !claimedCfgKeys.has(dispKey)) {
+    modesMap.delete(dispKey);
+  }
+  const nextModes = {};
+  modesMap.forEach((v, k) => { nextModes[k] = v; });
+  state.data.skillModes = nextModes;
+  sk.customMode = '';
+  renderSkills();
+  scheduleSkillSave(t('已恢复该技能默认上下文策略'));
+}
+
+function toggleSkillEnableByIdx(idx) {
+  const sk = skillState.list[idx];
+  if (!sk || !state.data) return;
+  const autoEnable = !!state.data.permissions?.autoEnableSkills;
+  const enSet = new Set((state.data.enabledSkills || []).map(x => String(x).toLowerCase()));
+  const disSet = new Set((state.data.disabledSkills || []).map(x => String(x).toLowerCase()));
+  const modesMap = buildSkillModesMap(state.data.skillModes);
+  const customMode = getSkillCustomMode(sk, modesMap);
+  const wasOn = isSkillEffectiveEnabled(sk, enSet, disSet, autoEnable, customMode);
+  if (wasOn) {
+    setSkillModeByIdx(idx, 'disabled');
+    return;
+  }
+  const pinSet = new Set((state.data.pinnedSkills || []).map(x => String(x).toLowerCase()));
+  const defMode = computeSkillDefaultContextMode(sk, isSkillEffectivePinned(sk, pinSet), state.data.pluginSkillsMode || 'deferred');
+  setSkillModeByIdx(idx, customMode || (defMode === 'summary' ? 'folded' : defMode));
 }
 
 function toggleSkillPinByIdx(idx) {
@@ -3731,6 +4056,14 @@ function toggleSkillPinByIdx(idx) {
   }
   if (!wasPinned) {
     pinMap.set(cfgKey, cfgName);
+    const modesMap = buildSkillModesMap(state.data.skillModes);
+    if (modesMap.get(cfgKey) === 'expanded' && sk.overrideMode !== 'off') {
+      modesMap.delete(cfgKey);
+      const nextModes = {};
+      modesMap.forEach((v, k) => { nextModes[k] = v; });
+      state.data.skillModes = nextModes;
+      sk.customMode = '';
+    }
   }
   state.data.pinnedSkills = Array.from(pinMap.values());
   sk.pinned = !wasPinned;
