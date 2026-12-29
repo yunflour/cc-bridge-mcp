@@ -201,6 +201,7 @@ func AppendAutoAllowedRoots(baseRoots []string, candidates []string) []string {
 	if len(out) == 0 {
 		return []string{}
 	}
+	baseCount := len(out)
 
 	isCovered := func(display, realCand string) bool {
 		for i := range existingReals {
@@ -220,9 +221,33 @@ func AppendAutoAllowedRoots(baseRoots []string, candidates []string) []string {
 		if isCovered(display, realCand) {
 			continue
 		}
-		out = append(out, realCand)
-		existingDisplays = append(existingDisplays, display)
-		existingReals = append(existingReals, realCand)
+		// 若新候选父目录覆盖了此前已加入的自动子目录（绝不修改 baseRoots），原位收敛为父目录并移除其余被覆盖子目录。
+		replaced := false
+		writeIdx := baseCount
+		for i := baseCount; i < len(out); i++ {
+			if IsPathInside(realCand, existingReals[i]) || IsPathInside(display, existingDisplays[i]) {
+				if !replaced {
+					out[writeIdx] = realCand
+					existingDisplays[writeIdx] = display
+					existingReals[writeIdx] = realCand
+					writeIdx++
+					replaced = true
+				}
+				continue
+			}
+			out[writeIdx] = out[i]
+			existingDisplays[writeIdx] = existingDisplays[i]
+			existingReals[writeIdx] = existingReals[i]
+			writeIdx++
+		}
+		out = out[:writeIdx]
+		existingDisplays = existingDisplays[:writeIdx]
+		existingReals = existingReals[:writeIdx]
+		if !replaced {
+			out = append(out, realCand)
+			existingDisplays = append(existingDisplays, display)
+			existingReals = append(existingReals, realCand)
+		}
 	}
 	return out
 }
@@ -242,7 +267,11 @@ func skillDirCandidates(s ConfigState, plugins []ClaudePluginSummary) []string {
 		candidates = append(candidates, s.PrimarySkillDir)
 	}
 	if cHome := ResolveClaudeHome(); cHome != "" {
-		candidates = append(candidates, filepath.Join(cHome, "skills"))
+		candidates = append(candidates,
+			filepath.Join(cHome, "skills"),
+			filepath.Join(cHome, "commands"),
+			filepath.Join(cHome, "agents"),
+		)
 	}
 	if home != "" {
 		for _, entry := range ToolCatalog {
@@ -265,8 +294,16 @@ func skillDirCandidates(s ConfigState, plugins []ClaudePluginSummary) []string {
 		// 共享 marketplace 不能把未声明的兄弟技能一起放行。
 		skills := filepath.Join(p.Dir, "skills")
 		if !p.SharedMktRoot {
-			if isRealPathInside(p.Dir, skills) {
-				candidates = append(candidates, skills)
+			for _, dir := range []string{
+				skills,
+				filepath.Join(p.Dir, "commands"),
+				filepath.Join(p.Dir, "agents"),
+				p.CommandsRoot,
+				p.AgentsRoot,
+			} {
+				if dir != "" && normComparePath(dir) != normComparePath(p.Dir) && isRealPathInside(p.Dir, dir) {
+					candidates = append(candidates, dir)
+				}
 			}
 			continue
 		}

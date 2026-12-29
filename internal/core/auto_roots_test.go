@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -293,5 +294,127 @@ func TestExtractLocalMCPServerDirs(t *testing.T) {
 	// Expected: ws + srvDirA + srvDirB (fakeHome and claudeHome rejected; srvDirB deduped)
 	if len(got) != 3 {
 		t.Fatalf("expected 3 roots (ws + srvDirA + srvDirB), got %d: %v", len(got), got)
+	}
+}
+
+func TestAutoRoots_ChildToParentConvergenceAndCommandsAgents(t *testing.T) {
+	fakeHome := t.TempDir()
+	claudeHome := setIsolatedHomeEnv(t, fakeHome)
+
+	primaryWS := filepath.Join(t.TempDir(), "primary-ws")
+	parentCandidate := filepath.Join(t.TempDir(), "parent-bundle")
+	childBaseWS := filepath.Join(parentCandidate, "nested-base-ws")
+	omcRoot := filepath.Join(claudeHome, "plugins", "cache", "omc", "oh-my-claudecode", "5.29.1")
+	ompRoot := filepath.Join(claudeHome, "plugins", "cache", "oh-my-paper", "omp", "1.0.0")
+
+	for _, d := range []string{
+		primaryWS,
+		childBaseWS,
+		filepath.Join(claudeHome, "commands"),
+		filepath.Join(claudeHome, "agents"),
+		filepath.Join(omcRoot, ".claude-plugin"),
+		filepath.Join(omcRoot, "skills", "review"),
+		filepath.Join(omcRoot, "commands"),
+		filepath.Join(omcRoot, "agents"),
+		filepath.Join(ompRoot, ".claude-plugin"),
+		filepath.Join(ompRoot, "commands"),
+		filepath.Join(ompRoot, "agents"),
+		filepath.Join(ompRoot, "scripts"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// 1. AppendAutoAllowedRoots: later broader parent converges earlier narrower auto-children without touching baseRoots.
+	got := AppendAutoAllowedRoots(
+		[]string{primaryWS, childBaseWS},
+		[]string{
+			filepath.Join(omcRoot, "skills"),
+			filepath.Join(omcRoot, "commands"),
+			filepath.Join(ompRoot, "commands"),
+			omcRoot,
+			parentCandidate, // ancestor of baseRoots[1] -> must NOT drop baseRoots[1]
+		},
+	)
+	if len(got) != 5 {
+		t.Fatalf("expected 5 roots (2 base + omcRoot + omp/commands + parentCandidate), got %d: %v", len(got), got)
+	}
+	if got[0] != primaryWS || got[1] != childBaseWS {
+		t.Fatalf("baseRoots were altered or reordered: %v", got)
+	}
+	if !isSameCanonicalPath(got[2], omcRoot) || !isSameCanonicalPath(got[3], filepath.Join(ompRoot, "commands")) || !isSameCanonicalPath(got[4], parentCandidate) {
+		t.Fatalf("unexpected converged auto roots: %v", got)
+	}
+
+	// 2. Full runtime discovery: global commands/agents + omp (with text-file skills symlink) + omc convergence.
+	writeFile := func(p, body string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	writeFile(filepath.Join(claudeHome, "commands", "commit.md"), "# commit")
+	writeFile(filepath.Join(claudeHome, "agents", "reviewer.md"), "# reviewer")
+	writeFile(filepath.Join(claudeHome, "settings.json"), `{"enabledPlugins":{"oh-my-claudecode@omc":true,"omp@oh-my-paper":true}}`)
+	writeFile(filepath.Join(omcRoot, ".claude-plugin", "plugin.json"), `{"name":"oh-my-claudecode","version":"5.29.1"}`)
+	writeFile(filepath.Join(omcRoot, ".mcp.json"), `{"mcpServers":{"t":{"command":"node","args":["bridge.cjs"]}}}`)
+	writeFile(filepath.Join(omcRoot, "skills", "review", "SKILL.md"), "---\nname: review\ndescription: review\n---\n")
+	writeFile(filepath.Join(omcRoot, "commands", "compact.md"), "# compact")
+	writeFile(filepath.Join(omcRoot, "agents", "executor.md"), "# executor")
+	writeFile(filepath.Join(ompRoot, ".claude-plugin", "plugin.json"), `{"name":"omp","version":"1.0.0"}`)
+	// 模拟 Windows Git 检出 POSIX 软链时生成的纯文本 skills 文件。
+	writeFile(filepath.Join(ompRoot, "skills"), "../../skills")
+	writeFile(filepath.Join(ompRoot, "commands", "write.md"), "# write")
+	writeFile(filepath.Join(ompRoot, "agents", "conductor.md"), "# conductor")
+	writeFile(filepath.Join(ompRoot, "scripts", "hook.mjs"), "// hook")
+
+	installedPayload, err := json.Marshal(map[string]any{
+		"version": 2,
+		"plugins": map[string]any{
+			"oh-my-claudecode@omc": []map[string]any{{"scope": "user", "installPath": omcRoot, "version": "5.29.1"}},
+			"omp@oh-my-paper":      []map[string]any{{"scope": "user", "installPath": ompRoot, "version": "1.0.0"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(filepath.Join(claudeHome, "plugins", "installed_plugins.json"), string(installedPayload))
+
+	rc := NewRuntimeConfigWithOverrides(primaryWS, map[string]string{
+		"LOCAL_CONTROL_ROOTS": primaryWS,
+		"ALLOW_WRITES":        "1",
+	})
+	st := rc.State()
+	autoRoots := st.AllowedRoots[len(st.ConfiguredRoots()):]
+
+	for _, wantDir := range []string{
+		filepath.Join(claudeHome, "commands"),
+		filepath.Join(claudeHome, "agents"),
+		filepath.Join(ompRoot, "commands"),
+		filepath.Join(ompRoot, "agents"),
+		omcRoot,
+	} {
+		if !IsInsideAnyRoot(autoRoots, wantDir) {
+			t.Fatalf("expected %q to be auto-authorized; autoRoots=%v", wantDir, autoRoots)
+		}
+	}
+
+	omcHits := 0
+	for _, r := range autoRoots {
+		if IsInsideAnyRoot([]string{omcRoot}, r) {
+			omcHits++
+		}
+	}
+	if omcHits != 1 {
+		t.Fatalf("expected oh-my-claudecode to converge to a single auto-root entry, got %d in %v", omcHits, autoRoots)
+	}
+
+	// Non-MCP plugin root / scripts and top-level ~/.claude/settings.json must stay outside AllowedRoots.
+	if _, err := rc.ResolveAllowedPath(filepath.Join(claudeHome, "settings.json"), true, "write"); err == nil {
+		t.Fatalf("expected ~/.claude/settings.json to stay outside AllowedRoots")
+	}
+	if _, err := rc.ResolveAllowedPath(filepath.Join(ompRoot, "scripts", "hook.mjs"), true, "write"); err == nil {
+		t.Fatalf("expected non-MCP plugin scripts outside commands/agents to stay outside AllowedRoots")
 	}
 }
