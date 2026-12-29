@@ -83,8 +83,12 @@ func TestDanglingSymlinkEscapeBlockedOnWrite(t *testing.T) {
 			t.Fatalf("create junction: %v (%s)", err, out)
 		}
 		junction := filepath.Join(tmp, "dangling")
-		if actual, err := core.ResolveExistingPath(junction); err != nil || !strings.EqualFold(actual, target) {
-			t.Fatalf("expected junction to %q, got %q (%v)", target, actual, err)
+		wantTarget, err := core.ResolveExistingPath(target)
+		if err != nil {
+			t.Fatalf("resolve target %q: %v", target, err)
+		}
+		if actual, err := core.ResolveExistingPath(junction); err != nil || !strings.EqualFold(actual, wantTarget) {
+			t.Fatalf("expected junction to %q, got %q (%v)", wantTarget, actual, err)
 		}
 		if err := os.Remove(target); err != nil {
 			t.Fatal(err)

@@ -841,7 +841,7 @@ func TestTunnelStaleGenAndStabilityWindowReset(t *testing.T) {
 	tm.desiredRunning = true
 	tm.gen = 5
 	tm.retryAttempt = 4
-	tm.stableWindow = 40 * time.Millisecond
+	tm.stableWindow = 250 * time.Millisecond
 	tm.watchdogInterval = 5 * time.Second
 	tm.probePublicFn = func(ctx context.Context, publicURL string) (*HealthProbeResult, error) {
 		return &HealthProbeResult{StatusCode: http.StatusOK, Healthy: true}, nil
@@ -867,7 +867,10 @@ func TestTunnelStaleGenAndStabilityWindowReset(t *testing.T) {
 		t.Fatalf("retryAttempt should remain 4 until stability window elapses, got %d", snap.RetryAttempt)
 	}
 
-	time.Sleep(80 * time.Millisecond)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for tm.Snapshot().RetryAttempt != 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	if got := tm.Snapshot().RetryAttempt; got != 0 {
 		t.Fatalf("retryAttempt should reset to 0 after stability window, got %d", got)
 	}

@@ -108,6 +108,9 @@ func TestAppendAutoAllowedRoots_SymlinkDeduplication(t *testing.T) {
 	if len(got) != 2 || !isSameCanonicalPath(got[1], realSkills) {
 		t.Fatalf("expected symlink pointing to same real skills dir to be deduplicated, got %d: %v", len(got), got)
 	}
+	if !IsInsideAnyRoot([]string{realSkills}, filepath.Join(linkSkills, "nested")) || !IsInsideAnyRoot([]string{linkSkills}, filepath.Join(realSkills, "nested")) {
+		t.Fatalf("expected IsInsideAnyRoot to match symlink/junction alias bidirectionally: real=%q link=%q", realSkills, linkSkills)
+	}
 	// 仅授权链接的父目录时，链接外的实际目标不在授权范围内。
 	cfg := &RuntimeConfig{state: ConfigState{AllowedRoots: []string{filepath.Dir(linkSkills)}}}
 	if err := os.WriteFile(filepath.Join(realSkills, "existing.txt"), []byte("untouched"), 0600); err != nil {

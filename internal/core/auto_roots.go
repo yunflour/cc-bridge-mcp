@@ -37,10 +37,12 @@ func CanonicalizeDirPath(raw string) (display string, realPath string, ok bool) 
 }
 
 func isSameCanonicalPath(a, b string) bool {
-	if a == "" || b == "" {
+	ca := canonicalPathOrClean(a)
+	cb := canonicalPathOrClean(b)
+	if ca == "" || cb == "" {
 		return false
 	}
-	return IsPathInside(a, b) && IsPathInside(b, a)
+	return IsPathInside(ca, cb) && IsPathInside(cb, ca)
 }
 
 func canonicalPathOrClean(p string) string {
@@ -54,7 +56,7 @@ func canonicalPathOrClean(p string) string {
 		return filepath.Clean(StripWindowsVerbatimPrefix(expanded))
 	}
 	clean := filepath.Clean(StripWindowsVerbatimPrefix(abs))
-	if resolved, err := ResolveExistingPath(clean); err == nil && strings.TrimSpace(resolved) != "" {
+	if resolved, err := ResolveRealPathAny(clean); err == nil && strings.TrimSpace(resolved) != "" {
 		return filepath.Clean(StripWindowsVerbatimPrefix(resolved))
 	}
 	return clean

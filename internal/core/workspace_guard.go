@@ -41,18 +41,29 @@ func ResolveRealPathAny(target string) (string, error) {
 	return resolveNonExistentPath(filepath.Clean(abs))
 }
 
-// IsInsideAnyRoot checks whether realCandidate is strictly inside at least one of AllowedRoots.
+// IsInsideAnyRoot checks whether realCandidate (after resolving symlinks, junctions, and Windows 8.3 short names)
+// is strictly inside at least one of AllowedRoots.
 func IsInsideAnyRoot(roots []string, realCandidate string) bool {
+	trimmed := strings.TrimSpace(realCandidate)
+	if trimmed == "" {
+		return false
+	}
+	cand, err := ResolveRealPathAny(trimmed)
+	if err != nil {
+		return false
+	}
+	cand = filepath.Clean(StripWindowsVerbatimPrefix(cand))
 	for _, r := range roots {
 		r = strings.TrimSpace(r)
 		if r == "" {
 			continue
 		}
-		realRoot, err := ResolveExistingPath(r)
+		realRoot, err := ResolveRealPathAny(r)
 		if err != nil {
-			realRoot = filepath.Clean(r)
+			continue
 		}
-		if IsPathInside(realRoot, realCandidate) {
+		realRoot = filepath.Clean(StripWindowsVerbatimPrefix(realRoot))
+		if IsPathInside(realRoot, cand) {
 			return true
 		}
 	}
