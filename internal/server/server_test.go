@@ -238,6 +238,64 @@ func TestAdminConfigPersistence(t *testing.T) {
 	}
 }
 
+func TestAdminRuntimeRootsStaySeparate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("DOTENV_CONFIG_PATH", "")
+	srv, _, secret := setupTestServer(t)
+	defer srv.Close()
+	work := t.TempDir()
+	dir := filepath.Join(home, ".claude", "skills")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	call := func(method, endpoint string, data any) []byte {
+		t.Helper()
+		payload, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(method, "/api/ui/admin/"+endpoint, bytes.NewReader(payload))
+		req.Header.Set("X-Secret-Key", secret)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: status %d", endpoint, w.Code)
+		}
+		return w.Body.Bytes()
+	}
+	call(http.MethodPost, "config", map[string]any{"allowedRoots": []string{work}})
+	var data struct{ AllowedRoots, AutoAllowedRoots []string }
+	if err := json.Unmarshal(call(http.MethodGet, "state", nil), &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.AllowedRoots) != 1 || data.AllowedRoots[0] != work || !core.IsInsideAnyRoot(data.AutoAllowedRoots, dir) {
+		t.Fatalf("unexpected manual/automatic roots: %+v", data)
+	}
+	newWork := t.TempDir()
+	res := srv.Registry.CallTool("workspace_switch", map[string]any{"target_workspace_dir": newWork}, core.AuthContext{Kind: "secret-key"})
+	if res.IsError {
+		t.Fatalf("switch: %+v", res)
+	}
+	s := srv.Config.State()
+	if len(s.ConfiguredRoots()) != 2 || !core.IsInsideAnyRoot(s.ConfiguredRoots()[:1], newWork) || !core.IsInsideAnyRoot(s.AllowedRoots, dir) {
+		t.Fatalf("workspace switch changed root types: %v", s.AllowedRoots)
+	}
+	values, err := core.ParseDotEnv(s.EnvFilePath)
+	if err != nil || values["LOCAL_CONTROL_ROOTS"] != strings.Join(s.ConfiguredRoots(), string(os.PathListSeparator)) {
+		t.Fatalf("runtime roots were persisted: %v", err)
+	}
+	call(http.MethodPost, "config", map[string]any{"allowedRoots": []string{}})
+	srv.Upstreams.SyncClaudeCodeServers()
+	if len(srv.Config.State().AllowedRoots) != 0 {
+		t.Fatal("clearing the last workspace must remove automatic grants too")
+	}
+}
+
 func TestCustomSecretKeyAndRootManagement(t *testing.T) {
 	srv, tmp, secret := setupTestServer(t)
 	h := srv.Handler()

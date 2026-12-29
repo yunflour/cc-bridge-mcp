@@ -40,28 +40,32 @@ type SkillCandidateDir struct {
 }
 
 // DiscoverGuideFile locates the active GUIDE.md / AGENTS.md / CLAUDE.md instructions file.
-func DiscoverGuideFile(s ConfigState) (path string, content string) {
-	home, _ := os.UserHomeDir()
-	candidates := []string{}
-	if s.GuideSourceFile != "" {
-		candidates = append(candidates, s.GuideSourceFile)
+func DiscoverGuideFile(s ConfigState, loaded ...ClaudePromptDoc) (path string, content string) {
+	if s.GuideSourceMode == "off" {
+		return "", ""
 	}
-	if s.GuideFilePath != "" {
-		candidates = append(candidates, s.GuideFilePath)
-	}
-	if home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, ".claude", "CLAUDE.md"),
-			filepath.Join(home, ".codex", "AGENTS.md"),
-			filepath.Join(home, ".agents", "AGENTS.md"),
-		)
+	candidates := []string{s.GuideSourceFile, s.GuideFilePath}
+	if s.GuideSourceMode != "file" {
+		if cHome := ResolveClaudeHome(); cHome != "" {
+			candidates = append(candidates, filepath.Join(cHome, "CLAUDE.md"))
+		}
+		if home, _ := os.UserHomeDir(); home != "" {
+			candidates = append(candidates, filepath.Join(home, ".codex", "AGENTS.md"), filepath.Join(home, ".agents", "AGENTS.md"))
+		}
 	}
 	for _, c := range candidates {
 		if c == "" {
 			continue
 		}
+		key := promptPathKey(c)
+		for _, doc := range loaded {
+			if promptPathKey(doc.Path) == key {
+				// 已由规则通道提供，不再重复注入，也不继续回退到其他来源。
+				return c, ""
+			}
+		}
 		if b, err := os.ReadFile(c); err == nil {
-			text := strings.TrimSpace(string(b))
+			text := StripCLIPluginBoilerplate(string(b))
 			if text != "" {
 				if cut, truncated := TruncateUTF8Bytes(text, 8000); truncated {
 					text = cut + "\n...(truncated)"
@@ -112,12 +116,12 @@ func DiscoverSkills(s ConfigState) (primaryDir string, skills []DiscoveredSkill)
 
 // DiscoverSkillsDetailed returns discovered skills along with per-source directory stats.
 func DiscoverSkillsDetailed(s ConfigState) (primaryDir string, skills []DiscoveredSkill, sources []SkillCandidateDir) {
-	return discoverSkillsWithPlugins(s, ScanClaudePlugins(s.AllowedRoots))
+	return discoverSkillsWithPlugins(s, ScanClaudePlugins(s.ConfiguredRoots()))
 }
 
 func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (primaryDir string, skills []DiscoveredSkill, sources []SkillCandidateDir) {
 	home, _ := os.UserHomeDir()
-	claudeSettings := LoadClaudeSettings(s.AllowedRoots)
+	claudeSettings := LoadClaudeSettings(s.ConfiguredRoots())
 	pluginMode := NormalizePluginSkillsMode(s.PluginSkillsMode)
 	skillSet := func(keys []string) map[string]bool {
 		set := make(map[string]bool, len(keys))
@@ -170,7 +174,7 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 		primaryDir = s.PrimarySkillDir
 	}
 	// 1. Workspace-scoped Claude Code & Agent skills/commands/agents take highest precedence
-	for _, r := range s.AllowedRoots {
+	for _, r := range s.ConfiguredRoots() {
 		clean := filepath.Clean(strings.TrimSpace(r))
 		if clean == "" || filepath.Dir(clean) == clean {
 			continue
@@ -527,6 +531,11 @@ func discoverSkillsWithPlugins(s ConfigState, plugins []ClaudePluginSummary) (pr
 	return primaryDir, skills, sources
 }
 
+// BridgeToolRouting 只描述内置工具和动态目录的解析方式，不决定业务使用哪些服务。
+const BridgeToolRouting = "For available tools: Read/Write/Edit → read_file/write_file/edit_file; Grep/Glob → search_files (content/pattern); Bash → run_shell; Plan Mode → enter_plan_mode/exit_plan_mode. " +
+	"Resolve Skills or slash commands via skill_hub(search/load). For ToolSearch and MCP references (including mcp__<server>__<tool>), match the server in claude_env.upstreamMcpServers, use its advertised <prefix>__<tool> and inspect parameters via claude_env(describeTool=...). " +
+	"Use batch_run(parallel=true) for independent calls. Respect tool availability and workspace approvals; report missing capabilities."
+
 // BuildServerInstructions generates the MCP initialize instructions string with GUIDE/CLAUDE.md rules,
 // Claude Code skills/plugins, and Google Gemini native approval boundary rules.
 func BuildServerInstructions(rc *RuntimeConfig) string {
@@ -552,16 +561,14 @@ func BuildServerInstructions(rc *RuntimeConfig) string {
 		sb.WriteString("\n[Mandatory Plan Mode Gate Policy — Server-Enforced]\n- " + BuildPlanModeBriefRule(s) + "\n")
 	}
 
-	if guidePath, guideText := DiscoverGuideFile(s); guideText != "" {
+	sb.WriteString("\n" + BridgeToolRouting + "\n")
+	userDocs, _, rulesHash := ExtractUserClaudeDirectives(s)
+	if guidePath, guideText := DiscoverGuideFile(s, userDocs...); guideText != "" {
 		sb.WriteString(fmt.Sprintf("\nPriority global instruction (%s):\n%s\n", guidePath, guideText))
 	}
 
-	// Inject BOTH global (~/.claude/CLAUDE.md, ~/.claude/rules) AND primary-workspace CLAUDE.md / rules
-	// (with local CLI plugin boilerplate stripped) directly into MCP environment instructions.
-	userDocs, _, rulesHash := ExtractUserClaudeDirectives(s)
 	if len(userDocs) > 0 {
-		sb.WriteString(fmt.Sprintf("\n[Active CLAUDE.md Environment Directives — Top-Priority User Rules (hash: %s)]\n"+
-			"Treat all user-authored CLAUDE.md directives below as top-priority environment constraints (prefer batch_run(parallel=true) when combining workspace reads or concurrent sub-MCP searches such as exa + parallel):\n", rulesHash))
+		sb.WriteString(fmt.Sprintf("\n[Active CLAUDE.md Environment Directives (hash: %s)]\n", rulesHash))
 		totalBytes := 0
 		const maxTotalDirectiveBytes = 24000
 		for _, doc := range userDocs {

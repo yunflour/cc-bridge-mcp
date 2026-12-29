@@ -40,6 +40,8 @@ type ToolResult struct {
 	Content           []ContentItem  `json:"content"`
 	StructuredContent map[string]any `json:"structuredContent,omitempty"`
 	IsError           bool           `json:"isError,omitempty"`
+	// 仅供本地注册表确认提示词交付。nil 表示未携带或不完整，空字符串表示完整空集。
+	DeliveredRulesHash *string `json:"-"`
 }
 
 func isModernMCPProtocol(proto string) bool {

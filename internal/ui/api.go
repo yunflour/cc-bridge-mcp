@@ -517,7 +517,8 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 			"envFilePath":    s.EnvFilePath,
 			"mcpUrl":         mcpURL,
 			"secretKey":      s.SecretKey,
-			"allowedRoots":   s.AllowedRoots,
+			"allowedRoots":   s.ConfiguredRoots(),
+			"autoAllowedRoots": s.AllowedRoots[len(s.ConfiguredRoots()):],
 			"rootStatus":     rootStatus,
 			"localDrives":    core.DetectLocalDrives(),
 			"engines":        slow.engines,
@@ -768,6 +769,9 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 				core.SendJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()}, nil)
 				return
 			}
+		}
+		if body.AllowedRoots != nil && len(normalizedRoots) > 0 {
+			u.config.SyncAutoAllowedDirs()
 		}
 		if syncMcpWanted && u.upstreams != nil {
 			go u.upstreams.SyncClaudeCodeServers()
@@ -1557,7 +1561,7 @@ func (u *Router) dispatchAuthedAPI(w http.ResponseWriter, r *http.Request) {
 		}, nil)
 
 	case r.Method == http.MethodGet && p == "/api/ui/admin/mcp/discover":
-		sources := mcpclient.DiscoverLocalMCPConfigs(s.Port, s.AllowedRoots...)
+		sources := mcpclient.DiscoverLocalMCPConfigs(s.Port, s.ConfiguredRoots()...)
 		core.SendJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"sources": sources,

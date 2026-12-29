@@ -48,7 +48,7 @@ func IsInsideAnyRoot(roots []string, realCandidate string) bool {
 		if r == "" {
 			continue
 		}
-		realRoot, err := filepath.EvalSymlinks(r)
+		realRoot, err := ResolveExistingPath(r)
 		if err != nil {
 			realRoot = filepath.Clean(r)
 		}

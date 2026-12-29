@@ -150,7 +150,7 @@ func DiscoverClaudeToolHooks(s ConfigState) []DiscoveredToolHook {
 		addFile(filepath.Join(cHome, "settings.local.json"), "global", "~/.claude/settings.local.json", "")
 	}
 
-	for _, r := range s.AllowedRoots {
+	for _, r := range s.ConfiguredRoots() {
 		clean := filepath.Clean(strings.TrimSpace(r))
 		if clean == "" || filepath.Dir(clean) == clean {
 			continue
@@ -159,7 +159,7 @@ func DiscoverClaudeToolHooks(s ConfigState) []DiscoveredToolHook {
 		addFile(filepath.Join(clean, ".claude", "settings.local.json"), "workspace", ".claude/settings.local.json", "")
 	}
 
-	for _, p := range ScanClaudePlugins(s.AllowedRoots) {
+	for _, p := range ScanClaudePlugins(s.ConfiguredRoots()) {
 		addFile(filepath.Join(p.Dir, "hooks", "hooks.json"), "plugin", "plugin/"+p.Name+"/hooks.json", p.Dir)
 	}
 	return all

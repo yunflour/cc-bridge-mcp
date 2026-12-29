@@ -283,6 +283,7 @@ func (m *Manager) ReloadFromDisk() error {
 		}
 	}
 	m.mu.Unlock()
+	m.syncStdioRoots()
 
 	for _, c := range toClose {
 		c.Close()
@@ -336,6 +337,7 @@ func (m *Manager) UpsertServer(sc ServerConfig, previousName string) (ServerSnap
 	m.servers[sc.Name] = newManagedServer(sc)
 	err := m.persistLocked()
 	m.mu.Unlock()
+	m.syncStdioRoots()
 
 	for _, c := range toClose {
 		c.Close()
@@ -363,6 +365,7 @@ func (m *Manager) DeleteServer(name string) error {
 	delete(m.servers, name)
 	err := m.persistLocked()
 	m.mu.Unlock()
+	m.syncStdioRoots()
 
 	if c != nil {
 		c.Close()
@@ -407,6 +410,7 @@ func (m *Manager) SetServerEnabled(name string, enabled *bool, disabledTools *[]
 	}
 	err := m.persistLocked()
 	m.mu.Unlock()
+	m.syncStdioRoots()
 
 	if toClose != nil {
 		go toClose.Close()
@@ -467,6 +471,7 @@ func (m *Manager) BatchSetEnabled(names []string, enabled bool) ([]ServerSnapsho
 	}
 	err := m.persistLocked()
 	m.mu.Unlock()
+	m.syncStdioRoots()
 
 	for _, c := range toClose {
 		go c.Close()
@@ -518,6 +523,7 @@ func (m *Manager) ImportServers(list []ServerConfig, overwrite bool) ([]string, 
 	}
 	err := m.persistLocked()
 	m.mu.Unlock()
+	m.syncStdioRoots()
 
 	for _, c := range toClose {
 		c.Close()
@@ -638,7 +644,7 @@ func (m *Manager) connectOneWithMode(name string, fromAutoSync bool) error {
 
 	var roots []string
 	if m.config != nil {
-		roots = m.config.State().AllowedRoots
+		roots = m.config.State().ConfiguredRoots()
 	}
 	onUpstreamChange := func() {
 		m.refreshToolsFor(name, ms)
@@ -1286,7 +1292,7 @@ func (m *Manager) Snapshots() []ServerSnapshot {
 	}
 	var roots []string
 	if m.config != nil {
-		roots = m.config.State().AllowedRoots
+		roots = m.config.State().ConfiguredRoots()
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -1310,7 +1316,7 @@ func (m *Manager) Snapshots() []ServerSnapshot {
 func (m *Manager) SnapshotOne(name string) ServerSnapshot {
 	var roots []string
 	if m.config != nil {
-		roots = m.config.State().AllowedRoots
+		roots = m.config.State().ConfiguredRoots()
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()

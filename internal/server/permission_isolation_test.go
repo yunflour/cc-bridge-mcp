@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -61,8 +62,34 @@ func TestDanglingSymlinkEscapeBlockedOnWrite(t *testing.T) {
 	outsideTarget := filepath.Join(outsideDir, "escaped.txt")
 	linkPath := filepath.Join(tmp, "dangling_link.txt")
 
+	defer srv.Close()
 	if err := os.Symlink(outsideTarget, linkPath); err != nil {
-		t.Skipf("os.Symlink not permitted in this environment: %v", err)
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		// 非管理员 Windows 账号：先验证联接确实指向外部目录，再移除临时目标使其悬空。
+		t.Log("file symlinks unavailable; testing a dangling directory junction")
+		target := filepath.Join(outsideDir, "target")
+		if err := os.Mkdir(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rel, err := filepath.Rel(tmp, target)
+		if err != nil || strings.ContainsAny(rel, `&|<>^%!"`) {
+			t.Fatalf("unexpected temp path: %q (%v)", rel, err)
+		}
+		cmd := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", "dangling", rel)
+		cmd.Dir = tmp
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("create junction: %v (%s)", err, out)
+		}
+		junction := filepath.Join(tmp, "dangling")
+		if actual, err := core.ResolveExistingPath(junction); err != nil || !strings.EqualFold(actual, target) {
+			t.Fatalf("expected junction to %q, got %q (%v)", target, actual, err)
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		linkPath = filepath.Join(junction, "escaped.txt")
 	}
 	if _, err := srv.Config.ResolveAllowedPath(linkPath, false, "write"); err == nil {
 		t.Fatalf("expected ResolveAllowedPath to block dangling symlink escaping AllowedRoots")

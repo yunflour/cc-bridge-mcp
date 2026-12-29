@@ -15,14 +15,22 @@
 
 ### 2. Google Gemini 平台端原生审批（Windows 本机零弹窗）
 把 Google Gemini 作为唯一控制中枢，彻底摒弃打断思路的 Windows 本地弹窗，并利用隐藏桌面技术在后台静默执行终端子进程：
-- **安全工作目录内自动放行（`readOnlyHint: true`）**：在当前授权工作目录（默认 `.exe` 所在目录，可随时切换）内，文件读写/编辑（`read_file` / `write_file` / `edit_file`）、终端执行（`run_shell` / `run_command`）、技能与批处理（`claude_env` / `skill_hub` / `batch_run`）以及参数未越界的子 MCP 工具自动免确认运行。
-- **越界访问强制由 Gemini 聊天框弹窗审批（`destructiveHint: true`）**：服务端 `WorkspaceGuard` 实时校验符号链接、跨盘符路径、`..` 跳转、系统环境变量与子 MCP 参数。一旦任何操作触及工作目录之外或请求切换工作目录，自动拦截免确认调用并引导 Gemini 改调 `external_fs`、`external_shell`、`external_sub_mcp` 或 `workspace_switch`，**直接在 Google Gemini 聊天界面弹出原生确认卡片由你点击批准**。
+- **手动工作区**：`LOCAL_CONTROL_ROOTS` 的第一项是主工作区。未设置该变量时，现有默认行为是自动检测本地磁盘；建议显式配置所需的项目目录。显式清空列表则不会再添加自动目录。
+- **自动授予的目录**：管理页将运行时发现的技能目录、专用 MCP 目录、提供 MCP 的已启用插件目录、已启用本地 stdio 服务的工作目录和识别出的入口目录单独展示。它们在现有权限开关允许时可供普通工具读写及运行技能脚本，不会被提升为主工作区、用于递归发现项目配置或写回 `.env`。目录若另有手动授权或仍被其他来源覆盖，停用单个服务不会撤销这些独立授权。请只启用可信的本地服务和插件。
+- **工作区外审批**：启用 `GEMINI_NATIVE_APPROVAL` 时，普通工具会拒绝检测到的越界请求，并提示使用 `external_fs`、`external_shell`、`external_sub_mcp` 或 `workspace_switch`。实际确认界面由客户端决定；工具注解不是服务端审批凭证。自动化测试直接检查拒绝路径和专用入口，不会发起真实 Gemini 会话或弹窗。
 
 ### 3. Claude Code 私有生态「零维护」自动热同步
 保持所有私有 Skills、提示词与插件留在本地硬盘随时编辑，不上传云端、不占网页端技能配额：
 - **全局与项目提示词自动融合**：实时读取全局 `~/.claude/CLAUDE.md`、`~/.claude/rules/*.md` 以及工作区 `CLAUDE.md`、`.claude/rules/*.md`、`AGENTS.md`、`.claude/agent-memory/MEMORY.md`。
 - **Skills 与 Plugins 按需懒加载**：自动扫描工作区 `.claude/skills`、`.claude/commands`、已安装的 Claude Plugins（`.claude-plugin/plugin.json`）及全局 `~/.claude/skills`；列表阶段仅返回名称与简介，需要时才通过 `skill_hub` 加载 `SKILL.md`、参考子文档或黑盒运行 `scripts/` 脚本。
 - **子 MCP 自动发现与代理**：自动解析项目 `.mcp.json`、`~/.claude.json`（全局与当前项目级 `projects[<工作区>].mcpServers`）以及**已安装且已启用**的 Claude Plugins 自带 `.mcp.json`（自动忽略未安装的 `marketplaces/` 插件商店示例模板，自动展开 `${VAR}` / `${VAR:-default}` 环境变量、继承 `settings.json` 中的 `env` 与 `.credentials.json` 中的 `mcpOAuth` 登录态，自动跳过未配置凭据的远端服务，并为 `npx` / `firebase-tools` 等进程内置防卡死与长超时支持）。
+
+#### 提示词导入与兼容性
+
+- `claude_env` 默认在 `activeUserDirectives` 返回一份清洗后的正文，`promptDocuments` 只列来源、范围和路径。依赖 `promptDocuments[].content` 的客户端可传 `promptFormat: "legacy"`，两种模式都会过滤成对的 `<!-- OMC:START -->` / `<!-- OMC:END -->` 区块。无需改写 `CLAUDE.md` 或为特定 MCP 另写规则。
+- `GUIDE_SOURCE_MODE=off` 关闭独立 GUIDE 注入；`file` 只查配置文件与本地 GUIDE，默认还会尝试全局来源。已作为规则加载的同一路径不会再次作为 GUIDE 注入。
+- `includePrompts:false` 和 `describeTool` 不确认规则已送达。删除最后一份已同步的规则后，下一次可同步的调用返回 `cleared`，而非修改聊天历史。
+- 分页时保持相同会话和请求参数，将 `nextCursor` 原样作为下次 `cursor`，不要自行计算偏移量。按顺序拼接 `chunk`，直到 `hasMore:false`。快照在内存中最多有效 5 分钟；过期、被淘汰、工作区或脱敏设置变化时，丢弃旧片段并从第一页重读。
 
 ### 4. 纯净单文件便携 `.exe`（零 C 盘污染）+ 图形控制台与系统托盘
 - **零 C 盘污染**：双击 `claude-bridge-mcp.exe` 启动后，生成的 `.env`、`.mcp-artifacts/`（含密钥、证书、`mcp_servers.json` 及自动下载的 `bin/cloudflared.exe`）与 `.mcp-audit/` 全部严格保存在 `.exe` 所在文件夹内，删除文件夹即彻底卸载。

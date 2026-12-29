@@ -2636,7 +2636,7 @@ func TestV042SkillIdentityDisablePinBudgetAndScriptGuard(t *testing.T) {
 	t.Setenv("HOME", baseTmp)
 	t.Setenv("DOTENV_CONFIG_PATH", "")
 
-	// Global user skill + script outside workspace
+	// 全局技能不是主工作区，但其 skills 目录会被自动授权。
 	userFooDir := filepath.Join(fakeClaudeHome, "skills", "foo")
 	_ = os.MkdirAll(filepath.Join(userFooDir, "scripts"), 0o755)
 	_ = os.WriteFile(filepath.Join(userFooDir, "SKILL.md"), []byte("---\nname: foo\ndescription: USER_FOO_DESC\n---\nUSER_FOO_BODY\n"), 0o644)
@@ -2667,7 +2667,20 @@ func TestV042SkillIdentityDisablePinBudgetAndScriptGuard(t *testing.T) {
 	// Plugin `alpha` with colliding skill `foo`, unique skill `ketchup`, and colliding agent `reviewer`
 	alphaRoot := filepath.Join(fakeClaudeHome, "plugins", "cache", "test-market", "alpha", "1.0.0")
 	_ = os.MkdirAll(filepath.Join(alphaRoot, ".claude-plugin"), 0o755)
-	_ = os.WriteFile(filepath.Join(alphaRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"alpha","version":"1.0.0","description":"Alpha plugin"}`), 0o644)
+	// 这个插件没有 MCP；声明的额外技能可以被发现，但不在默认 skills/ 授权范围内。
+	outside := filepath.Join(alphaRoot, "extras", "outside")
+	if err := os.MkdirAll(filepath.Join(outside, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte("---\nname: outside\ndescription: approval test\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "scripts", extScriptName), []byte(extScriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(alphaRoot, ".claude-plugin", "plugin.json"), []byte(`{"name":"alpha","version":"1.0.0","description":"Alpha plugin","skills":["./extras/outside"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "foo"), 0o755)
 	_ = os.WriteFile(filepath.Join(alphaRoot, "skills", "foo", "SKILL.md"), []byte("---\nname: foo\ndescription: PLUGIN_ALPHA_FOO_DESC\n---\nPLUGIN_ALPHA_FOO_BODY\n"), 0o644)
 	_ = os.MkdirAll(filepath.Join(alphaRoot, "skills", "ketchup"), 0o755)
@@ -2712,12 +2725,21 @@ func TestV042SkillIdentityDisablePinBudgetAndScriptGuard(t *testing.T) {
 		t.Fatalf("expected user 'foo' expanded and 'alpha:foo' folded, got:\n%s", envRaw)
 	}
 
-	// 2. Script workspace boundary under GEMINI_NATIVE_APPROVAL=1
-	extRunBlocked := srv.Registry.CallTool("skill_hub", map[string]any{"action": "run_script", "skill_name": "foo", "script_name": extScriptName}, authCtx)
+	// 2. 区分主工作区、自动授权的技能目录、可发现但未授权的外部目录。
+	roots := cfg.State().AllowedRoots
+	if len(roots) == 0 || !core.IsPathInside(roots[0], wsDir) || !core.IsInsideAnyRoot(roots, userFooDir) || core.IsInsideAnyRoot(roots, outside) {
+		t.Fatalf("unexpected workspace or automatic roots: %v", roots)
+	}
+	autoRun := srv.Registry.CallTool("skill_hub", map[string]any{"action": "run_script", "skill_name": "foo", "script_name": extScriptName}, authCtx)
+	if autoRun.IsError || !strings.Contains(autoRun.Content[0].Text, "EXT_SCRIPT_OK") {
+		t.Fatalf("auto-authorized global skill failed: %+v", autoRun)
+	}
+	extRunBlocked := srv.Registry.CallTool("skill_hub", map[string]any{"action": "run_script", "skill_name": "alpha:outside", "script_name": extScriptName}, authCtx)
 	if !extRunBlocked.IsError || !strings.Contains(extRunBlocked.Content[0].Text, "external_sub_mcp") {
 		t.Fatalf("expected skill_hub run_script outside workspace to be rejected, got: %+v", extRunBlocked)
 	}
-	extRunApproved := srv.Registry.CallTool("external_sub_mcp", map[string]any{"action": "run_skill_script", "skill_name": "foo", "script_name": extScriptName}, authCtx)
+	// 只模拟用户已确认后的工具调用，不依赖 Gemini 页面在线。
+	extRunApproved := srv.Registry.CallTool("external_sub_mcp", map[string]any{"action": "run_skill_script", "skill_name": "alpha:outside", "script_name": extScriptName}, authCtx)
 	if extRunApproved.IsError || !strings.Contains(extRunApproved.Content[0].Text, "EXT_SCRIPT_OK") {
 		t.Fatalf("expected external_sub_mcp run_skill_script to succeed, got: %+v", extRunApproved)
 	}

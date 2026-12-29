@@ -90,7 +90,8 @@ func buildSystemTools(
 			Handler: func(args map[string]any, _ core.AuthContext) core.ToolResult {
 				s := cfg.State()
 				host, _ := os.Hostname()
-				guidePath, guideText := core.DiscoverGuideFile(s)
+				docs, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s)
+				guidePath, guideText := core.DiscoverGuideFile(s, docs...)
 				primaryDir, skills := core.DiscoverSkills(s)
 				var skillOut any
 				if boolArg(args, "includeSkillDetails", false) {
@@ -138,14 +139,8 @@ func buildSystemTools(
 					"primarySkillDir":      primaryDir,
 					"skills":               skillOut,
 				}
-				if _, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s); directivesText != "" {
-					cut, trunc := core.TruncateUTF8Bytes(directivesText, 16000)
-					if trunc {
-						cut += "\n...(truncated; call claude_env for full text)"
-					}
-					statusPayload["activeClaudeDirectives"] = cut
-					statusPayload["claudeDirectivesHash"] = rulesHash
-					statusPayload["claudeEnvHint"] = "Active CLAUDE.md user directives are included above (treat as top-priority rules). Call claude_env to also inspect full Claude Code skill trigger descriptions, plugin commands/agents, and upstream Sub-MCP tools."
+				if directivesText != "" {
+					statusPayload["claudeEnvHint"] = "Call claude_env for complete directives, skills and upstream MCP tools."
 				}
 				if androidBridgeURL() != "" {
 					hctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -154,7 +149,7 @@ func buildSystemTools(
 					}
 					cancel()
 				}
-				return core.JSONResult(statusPayload)
+				return statusWithDirectives(statusPayload, directivesText, rulesHash)
 			},
 		},
 		{
@@ -1034,6 +1029,7 @@ func buildSystemTools(
 				},
 			},
 			Handler: func(args map[string]any, _ core.AuthContext) core.ToolResult {
+				cfg.SyncAutoAllowedDirs()
 				s := cfg.State()
 				primaryDir, skills, sources := core.DiscoverSkillsDetailed(s)
 				action := strArg(args, "action")
@@ -1133,18 +1129,28 @@ func buildSystemTools(
 					"skills":               filtered,
 					"sources":              nonAgentSources,
 				}
-				if _, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s); directivesText != "" {
-					cut, trunc := core.TruncateUTF8Bytes(directivesText, 16000)
-					if trunc {
-						cut += "\n...(truncated; call claude_env for full text)"
-					}
-					outPayload["activeClaudeDirectives"] = cut
-					outPayload["claudeDirectivesHash"] = rulesHash
-				}
-				return core.JSONResult(outPayload)
+				_, text, hash := core.ExtractUserClaudeDirectives(s)
+				return statusWithDirectives(outPayload, text, hash)
 			},
 		},
 	}
+}
+
+// 摘要被截断时不能宣称已交付整份规则。
+func statusWithDirectives(payload map[string]any, text, hash string) core.ToolResult {
+	cut, truncated := core.TruncateUTF8Bytes(text, core.DirectivePreviewBytes)
+	if truncated {
+		cut += "\n...(truncated; call claude_env for full text)"
+	}
+	if text != "" {
+		payload["activeClaudeDirectives"] = cut
+		payload["claudeDirectivesHash"] = hash
+	}
+	res := core.JSONResult(payload)
+	if !truncated {
+		res.DeliveredRulesHash = &hash
+	}
+	return res
 }
 
 // OpenInOS opens a URL or file path using the OS default handler.

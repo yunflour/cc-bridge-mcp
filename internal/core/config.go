@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -307,6 +308,7 @@ type ConfigState struct {
 	GuideSourceMode         string
 	GuideSourceFile         string
 	AllowedRoots            []string
+	autoRootCount           int // 只在 State() 返回的快照中记录运行时附加项。
 	AllowWrites             bool
 	AllowShell              bool
 	AllowUnsafeShell        bool
@@ -347,6 +349,9 @@ type SecretRotationEvent struct {
 
 // RuntimeConfig manages live configuration and path authorization.
 type RuntimeConfig struct {
+	autoMu            sync.Mutex // 串行化自动目录扫描，不占用配置写锁做磁盘发现。
+	autoRoots         []string
+	stdioRoots        []string
 	mu                sync.RWMutex
 	baseEnv           map[string]string
 	overrides         map[string]string
@@ -1046,6 +1051,7 @@ func NewRuntimeConfigWithOverrides(cwd string, overrides map[string]string) *Run
 		rc.lastEnvMtime = st.ModTime()
 		rc.lastEnvSize = st.Size()
 	}
+	rc.SyncAutoAllowedDirs()
 	return rc
 }
 
@@ -1136,7 +1142,12 @@ func formatSkillModesCSV(m map[string]string) string {
 func (rc *RuntimeConfig) State() ConfigState {
 	rc.mu.RLock()
 	defer rc.mu.RUnlock()
-	return rc.snapshotLocked()
+	s := rc.snapshotLocked()
+	if len(s.AllowedRoots) > 0 {
+		s.AllowedRoots = append(s.AllowedRoots, rc.autoRoots...)
+		s.autoRootCount = len(rc.autoRoots)
+	}
+	return s
 }
 
 func (rc *RuntimeConfig) snapshotLocked() ConfigState {
@@ -1156,7 +1167,11 @@ func (rc *RuntimeConfig) snapshotLocked() ConfigState {
 func (rc *RuntimeConfig) UpdateState(fn func(s *ConfigState)) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
+	roots := slices.Clone(rc.state.AllowedRoots)
 	fn(&rc.state)
+	if !slices.Equal(roots, rc.state.AllowedRoots) {
+		rc.autoRoots, rc.stdioRoots = nil, nil
+	}
 	SetDebugMode(rc.state.DebugMode)
 	rc.state.ConfigGeneration++
 }
@@ -1395,7 +1410,11 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	rc.state.GuideSourceMode = strings.ToLower(strings.TrimSpace(pickVal("GUIDE_SOURCE_MODE")))
 	rc.state.GuideSourceFile = ExpandHome(strings.TrimSpace(pickVal("GUIDE_SOURCE_FILE")))
 	if roots, ok := pick("LOCAL_CONTROL_ROOTS"); ok {
-		rc.state.AllowedRoots = parseRoots(rc.state.Cwd, roots, true)
+		nextRoots := parseRoots(rc.state.Cwd, roots, true)
+		if !slices.Equal(nextRoots, rc.state.AllowedRoots) {
+			rc.autoRoots, rc.stdioRoots = nil, nil
+		}
+		rc.state.AllowedRoots = nextRoots
 	}
 	if safe := pickVal("SAFE_EXECUTABLES"); safe != "" {
 		rc.state.SafeExecutables = parseSafeExecutables(safe)
@@ -1412,6 +1431,8 @@ func (rc *RuntimeConfig) Reload(force bool) bool {
 	}
 	listeners := append([]func(SecretRotationEvent){}, rc.secretListeners...)
 	rc.mu.Unlock()
+
+	rc.SyncAutoAllowedDirs()
 
 	if rotated {
 		for _, fn := range listeners {
@@ -1512,7 +1533,7 @@ func (rc *RuntimeConfig) assertPublicPath(candidate string) error {
 		if IsPathInside(privClean, clean) {
 			return errors.New("private runtime path")
 		}
-		if privReal, err := filepath.EvalSymlinks(privClean); err == nil && IsPathInside(privReal, clean) {
+		if privReal, err := ResolveExistingPath(privClean); err == nil && IsPathInside(privReal, clean) {
 			return errors.New("private runtime path")
 		}
 	}
@@ -1528,7 +1549,7 @@ func resolveNonExistentPath(candidate string) (string, error) {
 			fi, err := os.Lstat(probe)
 			if err == nil {
 				if fi.Mode()&os.ModeSymlink != 0 {
-					if realBase, err := filepath.EvalSymlinks(probe); err == nil {
+					if realBase, err := ResolveExistingPath(probe); err == nil {
 						rel, _ := filepath.Rel(probe, cur)
 						return filepath.Join(realBase, rel), nil
 					}
@@ -1543,12 +1564,15 @@ func resolveNonExistentPath(candidate string) (string, error) {
 					cur = filepath.Clean(filepath.Join(linkTarget, rel))
 					break
 				}
-				realBase, err := filepath.EvalSymlinks(probe)
+				realBase, err := ResolveExistingPath(probe)
 				if err != nil {
-					realBase = probe
+					return "", err
 				}
 				rel, _ := filepath.Rel(probe, cur)
 				return filepath.Join(realBase, rel), nil
+			}
+			if !os.IsNotExist(err) {
+				return "", err
 			}
 			parent := filepath.Dir(probe)
 			if parent == probe {
@@ -1587,9 +1611,9 @@ func (rc *RuntimeConfig) ResolveAllowedPath(inputPath string, mustExist bool, ac
 		if _, err := os.Stat(candidate); err != nil {
 			return "", err
 		}
-		real, err := filepath.EvalSymlinks(candidate)
+		real, err := ResolveExistingPath(candidate)
 		if err != nil {
-			real = candidate
+			return "", err
 		}
 		finalPath = real
 	} else {
@@ -1609,7 +1633,7 @@ func (rc *RuntimeConfig) ResolveAllowedPath(inputPath string, mustExist bool, ac
 
 	// Allow reading/editing the configured guide file directly.
 	if s.GuideFilePath != "" {
-		guideReal, err := filepath.EvalSymlinks(s.GuideFilePath)
+		guideReal, err := ResolveExistingPath(s.GuideFilePath)
 		if err != nil {
 			guideReal = filepath.Clean(s.GuideFilePath)
 		}
@@ -1635,8 +1659,11 @@ func (rc *RuntimeConfig) ResolveAllowedPath(inputPath string, mustExist bool, ac
 	}
 
 	for _, root := range roots {
-		realRoot, err := filepath.EvalSymlinks(root)
+		realRoot, err := ResolveExistingPath(root)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				continue
+			}
 			realRoot = root
 		}
 		if IsPathInside(realRoot, finalPath) {
@@ -1711,6 +1738,9 @@ func (rc *RuntimeConfig) UpdateStateAndPersistToEnv(fn func(*ConfigState)) error
 	}
 	if err := rc.persistLocked(next); err != nil {
 		return err
+	}
+	if !slices.Equal(next.AllowedRoots, rc.state.AllowedRoots) {
+		rc.autoRoots, rc.stdioRoots = nil, nil
 	}
 	next.ConfigGeneration++
 	rc.state = next

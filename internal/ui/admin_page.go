@@ -3345,6 +3345,14 @@ function renderRoots() {
       '</div>' +
     '</div>';
   }).join('');
+  // 自动目录只展示，不参与工作区排序、移除或保存，防止临时权限被写回 .env。
+  const automatic = state.data?.autoAllowedRoots || [];
+  if (automatic.length) {
+    const label = t('自动授权的技能与 MCP 目录（运行时）');
+    document.getElementById('rootsList').insertAdjacentHTML('beforeend',
+      '<details><summary>' + esc(label) + ' (' + automatic.length + ')</summary>' +
+      automatic.map(path => '<div class="row mono" style="overflow-wrap:anywhere">' + esc(path) + '</div>').join('') + '</details>');
+  }
 }
 
 function renderSettings() {

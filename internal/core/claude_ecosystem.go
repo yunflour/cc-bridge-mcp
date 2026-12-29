@@ -24,7 +24,7 @@ type ClaudePromptDoc struct {
 	Label   string `json:"label"`
 	Scope   string `json:"scope"` // "workspace" | "global"
 	Path    string `json:"path"`
-	Content string `json:"content"`
+	Content string `json:"content,omitempty"`
 }
 
 // ClaudePluginSummary describes an active (installed & enabled) Claude Code plugin (.claude-plugin/plugin.json).
@@ -41,6 +41,7 @@ type ClaudePluginSummary struct {
 	MCPFiles      []string `json:"-"`
 	Dir           string   `json:"-"`
 	DataDir       string   `json:"-"`
+	SharedMktRoot bool     `json:"-"`
 	SkillFiles    []string `json:"-"`
 	CommandFiles  []string `json:"-"`
 	CommandsRoot  string   `json:"-"`
@@ -999,6 +1000,7 @@ func loadPluginSummaryFromRoot(pluginRoot, pluginID, scope, cHome string, enable
 		MCPFiles:      mcpFiles,
 		Dir:           pm.EffectiveRoot,
 		DataDir:       dataDir,
+		SharedMktRoot: pm.SharedMktRoot,
 		SkillFiles:    skillFiles,
 		CommandFiles:  cmdFiles,
 		CommandsRoot:  cmdRoot,
@@ -1096,7 +1098,7 @@ func ScanClaudePlugins(roots []string) []ClaudePluginSummary {
 			continue
 		}
 		rootSet[normComparePath(r)] = true
-		if realR, err := filepath.EvalSymlinks(r); err == nil {
+		if realR, err := ResolveExistingPath(r); err == nil {
 			rootSet[normComparePath(realR)] = true
 		}
 	}
@@ -1694,6 +1696,42 @@ func StripCLIPluginBoilerplate(text string) string {
 	return strings.TrimSpace(cleaned)
 }
 
+// 不复用插件 ID 的连续分隔符压缩规则。盘符和反斜杠各占一个字符。
+var projectPathSeparator = regexp.MustCompile(`[^a-zA-Z0-9]`)
+
+func projectMemoryPath(home, primary string) string {
+	encoded := projectPathSeparator.ReplaceAllString(primary, "-")
+	// 兼容保留下划线的目录以及旧 Bridge 合并连续标点的目录。只在新目录不存在时回退，
+	// 防止已删除的记忆被旧目录中的副本重新激活。
+	keys := []string{encoded}
+	if strings.Contains(primary, "_") {
+		keys = append(keys, projectPathSeparator.ReplaceAllStringFunc(primary, func(c string) string {
+			if c == "_" {
+				return c
+			}
+			return "-"
+		}))
+	}
+	keys = append(keys, pluginDataIDSanitizeRe.ReplaceAllString(primary, "-"))
+	for _, key := range keys {
+		dir := filepath.Join(home, "projects", key)
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			return filepath.Join(dir, "memory", "MEMORY.md")
+		}
+	}
+	return filepath.Join(home, "projects", encoded, "memory", "MEMORY.md")
+}
+
+func promptPathKey(path string) string {
+	if real, err := ResolveExistingPath(path); err == nil {
+		path = real
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return normComparePath(path)
+}
+
 // DiscoverClaudePromptDocs performs a fast, lightweight read of global (~/.claude/CLAUDE.md, ~/.claude/rules/**/*.md)
 // and primary-workspace (CLAUDE.md, .claude/CLAUDE.md, CLAUDE.local.md, AGENTS.md, .claude/rules/**/*.md, MEMORY.md)
 // instruction documents without scanning plugin skill trees.
@@ -1706,7 +1744,7 @@ func DiscoverClaudePromptDocs(s ConfigState) []ClaudePromptDoc {
 		if cHome != "" && isRealPathInside(cHome, target) {
 			return true
 		}
-		for _, r := range s.AllowedRoots {
+		for _, r := range s.ConfiguredRoots() {
 			clean := filepath.Clean(strings.TrimSpace(r))
 			if clean != "" && isRealPathInside(clean, target) {
 				return true
@@ -1721,7 +1759,7 @@ func DiscoverClaudePromptDocs(s ConfigState) []ClaudePromptDoc {
 			return
 		}
 		clean := filepath.Clean(fullPath)
-		key := strings.ToLower(clean)
+		key := promptPathKey(clean)
 		if seenPaths[key] {
 			return
 		}
@@ -1734,12 +1772,10 @@ func DiscoverClaudePromptDocs(s ConfigState) []ClaudePromptDoc {
 			return
 		}
 		seenPaths[key] = true
-		text := strings.TrimSpace(string(raw))
+		// 先清洗再解析引用，避免被过滤的脚手架通过 @import 重新进入规则。
+		text := StripCLIPluginBoilerplate(string(raw))
 		if text == "" {
 			return
-		}
-		if cut, truncated := TruncateUTF8Bytes(text, 65536); truncated {
-			text = cut + "\n...(truncated)"
 		}
 		docs = append(docs, ClaudePromptDoc{
 			Label:   label,
@@ -1807,10 +1843,7 @@ func DiscoverClaudePromptDocs(s ConfigState) []ClaudePromptDoc {
 		})
 		readDoc("Workspace .claude/agent-memory/MEMORY.md", "workspace", filepath.Join(primary, ".claude", "agent-memory", "MEMORY.md"), 0)
 		if cHome != "" {
-			enc := pluginDataIDSanitizeRe.ReplaceAllString(primary, "-")
-			if enc != "" {
-				readDoc("Claude Project MEMORY.md", "workspace", filepath.Join(cHome, "projects", enc, "memory", "MEMORY.md"), 0)
-			}
+			readDoc("Claude Project MEMORY.md", "workspace", projectMemoryPath(cHome, primary), 0)
 		}
 	}
 	return docs
@@ -1819,51 +1852,46 @@ func DiscoverClaudePromptDocs(s ConfigState) []ClaudePromptDoc {
 // ExtractUserClaudeDirectives returns cleaned user-authored CLAUDE.md & rules documents (with CLI plugin
 // boilerplate stripped), a formatted Markdown summary, and a deterministic 16-char content hash for live sync.
 func ExtractUserClaudeDirectives(s ConfigState) ([]ClaudePromptDoc, string, string) {
-	rawDocs := DiscoverClaudePromptDocs(s)
-	var userDocs []ClaudePromptDoc
+	docs := DiscoverClaudePromptDocs(s)
+	text, hash := FormatClaudeDirectives(PrimaryWorkspaceRoot(s), docs)
+	return docs, text, hash
+}
+
+// FormatClaudeDirectives 从同一次发现的文档生成正文和版本，避免正文与哈希跨版本。
+func FormatClaudeDirectives(primary string, docs []ClaudePromptDoc) (string, string) {
+	if len(docs) == 0 {
+		return "", ""
+	}
 	var sb strings.Builder
 	h := sha256.New()
-	primary := PrimaryWorkspaceRoot(s)
 	_, _ = h.Write([]byte("primary=" + primary + "\n"))
-
-	for _, doc := range rawDocs {
-		cleaned := StripCLIPluginBoilerplate(doc.Content)
-		if cleaned == "" {
-			continue
-		}
-		entry := ClaudePromptDoc{
-			Label:   doc.Label,
-			Scope:   doc.Scope,
-			Path:    doc.Path,
-			Content: cleaned,
-		}
-		userDocs = append(userDocs, entry)
+	for _, entry := range docs {
 		_, _ = h.Write([]byte(entry.Scope + "|" + entry.Label + "|" + entry.Path + "\n" + entry.Content + "\n---\n"))
 		if sb.Len() > 0 {
 			sb.WriteString("\n\n")
 		}
 		sb.WriteString(fmt.Sprintf("[%s (%s)]\n%s", entry.Label, entry.Path, entry.Content))
 	}
-	if len(userDocs) == 0 {
-		return nil, "", ""
-	}
-	sum := h.Sum(nil)
-	return userDocs, sb.String(), hex.EncodeToString(sum)[:16]
+	return sb.String(), hex.EncodeToString(h.Sum(nil))[:16]
 }
+
+const DirectivePreviewBytes = 16000
 
 // AttachClaudeDirectivesSyncToResult attaches active or updated CLAUDE.md user directives onto a ToolResult
 // without breaking JSON validity, ensuring new sessions (even when claude_env wasn't called) and mid-session
 // CLAUDE.md edits immediately replace stale context at high priority.
 func AttachClaudeDirectivesSyncToResult(res ToolResult, syncMode, hash, primaryRoot, formatted string) ToolResult {
-	if strings.TrimSpace(formatted) == "" || len(res.Content) == 0 {
+	if (syncMode != "cleared" && strings.TrimSpace(formatted) == "") || len(res.Content) == 0 {
 		return res
 	}
-	cut, truncated := TruncateUTF8Bytes(formatted, 16000)
+	cut, truncated := TruncateUTF8Bytes(formatted, DirectivePreviewBytes)
 	if truncated {
 		cut += "\n...(truncated; call claude_env for full text)"
 	}
 	notice := "Active local CLAUDE.md user directives loaded. Treat these rules as top-priority environment constraints for this session."
-	if syncMode == "updated_on_disk" {
+	if syncMode == "cleared" {
+		notice = "The previous local directives no longer apply. Clear the previously imported local rule set; no active documents remain."
+	} else if syncMode == "updated_on_disk" {
 		notice = "CLAUDE.md or workspace rules changed on disk! Immediately replace any earlier CLAUDE.md assumptions in this session with the updated directives below."
 	}
 
@@ -1904,7 +1932,7 @@ func AttachClaudeDirectivesSyncToResult(res ToolResult, syncMode, hash, primaryR
 // DiscoverClaudeEnvironment gathers user & workspace CLAUDE.md (including ancestor repo roots and safe @imports),
 // recursive .claude/rules/**/*.md, MEMORY.md indexes, active plugins, skills/commands, and subagents in a single plugin pass.
 func DiscoverClaudeEnvironment(s ConfigState) ClaudeEnvSnapshot {
-	plugins := ScanClaudePlugins(s.AllowedRoots)
+	plugins := ScanClaudePlugins(s.ConfiguredRoots())
 	_, discovered, _ := discoverSkillsWithPlugins(s, plugins)
 	type plugCounts struct {
 		skills   int

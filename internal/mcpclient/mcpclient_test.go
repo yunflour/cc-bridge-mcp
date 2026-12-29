@@ -254,6 +254,59 @@ func TestStdioSubprocessAggregation(t *testing.T) {
 	}
 }
 
+func TestStdioRootLifecycle(t *testing.T) {
+	cfg, _ := isolatedConfig(t)
+	mgr := mcpclient.NewManager(cfg, nil)
+	defer mgr.Close()
+	first, second := t.TempDir(), t.TempDir()
+	check := func(dir string, want bool) {
+		t.Helper()
+		s := cfg.State()
+		if core.IsInsideAnyRoot(s.AllowedRoots, dir) != want || core.IsInsideAnyRoot(s.ConfiguredRoots(), dir) {
+			t.Fatalf("unexpected automatic permission for %s: want %t, got %v", dir, want, s.AllowedRoots)
+		}
+	}
+	sc := mcpclient.ServerConfig{
+		Name: "local-echo", Transport: "stdio", Cwd: first, Command: os.Args[0],
+		Args: []string{"-test.run=TestHelperStdioMCPServer"}, Env: map[string]string{"GO_WANT_HELPER_STDIO_MCP": "1"},
+	}
+	if _, err := mgr.UpsertServer(sc, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(first, false)
+	sc.Enabled = true
+	if _, err := mgr.UpsertServer(sc, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(first, true)
+	// 自动目录不是工作区，不允许该目录中的项目配置递归注册其他服务。
+	if err := os.WriteFile(filepath.Join(first, ".mcp.json"), []byte(`{"mcpServers":{"nested":{"command":"node","args":["nested.js"],"disabled":true}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SyncClaudeCodeServers()
+	if len(mgr.Snapshots()) != 1 {
+		t.Fatal("automatic root was scanned as a workspace")
+	}
+	sc.Cwd = second
+	if _, err := mgr.UpsertServer(sc, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(first, false)
+	check(second, true)
+	if _, err := mgr.BatchSetEnabled([]string{sc.Name}, false); err != nil {
+		t.Fatal(err)
+	}
+	check(second, false)
+	if _, err := mgr.UpsertServer(sc, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(second, true)
+	if err := mgr.DeleteServer(sc.Name); err != nil {
+		t.Fatal(err)
+	}
+	check(second, false)
+}
+
 func TestParseMagpieAndCCSwitch(t *testing.T) {
 	magpieJSON := `{"mcp":[{"name":"autocad","transport":"stdio","command":"autocad-mcp","env":{"A":"1"},"hidden":true,"paused":["claude"]}]}`
 	mList := mcpclient.ParseMagpieLibraryJSON([]byte(magpieJSON))
@@ -596,4 +649,3 @@ func TestOfflineHTTPAutoReconnect(t *testing.T) {
 		t.Fatalf("expected status to return to 'offline' after host app closed, got %q", got)
 	}
 }
-

@@ -363,6 +363,7 @@
   "当前预设「{0}」：{1}": "Preset \"{0}\": {1}",
   "当前为自定义权限组合（已开启 {0} / 7 项），也可点击上方预设快速切换。": "Custom permission set ({0} / 7 enabled). Click a preset above to switch quickly.",
   "{0} 个目录": "{0} directories",
+  "自动授权的技能与 MCP 目录（运行时）": "Automatically authorized skill and MCP directories (runtime only)",
   "快速加入磁盘：": "Quick-add drives:",
   "当前无授权目录（可上方点击「浏览选择文件夹」或「一键加入本机所有盘」）": "No authorized directories (click \"Browse Folders\" or \"Add All Local Drives\" above)",
   "磁盘": "Drive",

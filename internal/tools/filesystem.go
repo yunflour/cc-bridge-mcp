@@ -75,7 +75,7 @@ func isProtectedRootPath(st core.ConfigState, p string) bool {
 	if filepath.Dir(clean) == clean {
 		return true
 	}
-	cleanReal, err := filepath.EvalSymlinks(clean)
+	cleanReal, err := core.ResolveExistingPath(clean)
 	if err != nil {
 		cleanReal = clean
 	}
@@ -86,7 +86,7 @@ func isProtectedRootPath(st core.ConfigState, p string) bool {
 		if core.IsPathInside(clean, root) || core.IsPathInside(cleanReal, root) {
 			return true
 		}
-		if realRoot, err := filepath.EvalSymlinks(root); err == nil {
+		if realRoot, err := core.ResolveExistingPath(root); err == nil {
 			if core.IsPathInside(clean, realRoot) || core.IsPathInside(cleanReal, realRoot) {
 				return true
 			}

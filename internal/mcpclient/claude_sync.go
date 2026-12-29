@@ -650,12 +650,12 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 	var discovered []ServerConfig
 	activeByLower := make(map[string]ServerConfig)
 	if autoSync {
-		discovered = DiscoverClaudeCodeServersWithOAuth(s.Port, s.AllowedRoots, m.oauth, false)
+		discovered = DiscoverClaudeCodeServersWithOAuth(s.Port, s.ConfiguredRoots(), m.oauth, false)
 		for _, sc := range discovered {
 			activeByLower[strings.ToLower(sc.Name)] = sc
 		}
 	}
-	inactivePluginSigs := DiscoverInactivePluginServerSignatures(s.AllowedRoots)
+	inactivePluginSigs := DiscoverInactivePluginServerSignatures(s.ConfiguredRoots())
 
 	var toClose []*Client
 	var toConnect []string
@@ -793,6 +793,7 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 	}
 	m.mu.Unlock()
 	m.syncMu.Unlock()
+	m.syncStdioRoots()
 
 	for _, c := range toClose {
 		c.Close()
@@ -807,6 +808,34 @@ func (m *Manager) reconcileClaudeServers(connectImmediately bool) int {
 		m.notifyChanged()
 	}
 	return len(toConnect)
+}
+
+// 串行读取最新服务表，避免过期的扫描结果在删除或禁用后重新授权。
+// 只在复制配置时持有服务表锁，不在该锁下访问磁盘。
+func (m *Manager) syncStdioRoots() {
+	if m.config == nil {
+		return
+	}
+	m.syncMu.Lock()
+	defer m.syncMu.Unlock()
+	m.mu.RLock()
+	var names []string
+	for name, ms := range m.servers {
+		if !m.closed && ms.cfg.Enabled && ms.cfg.Transport == "stdio" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	var cwds, commands []string
+	var args [][]string
+	for _, name := range names {
+		sc := m.servers[name].cfg
+		cwds = append(cwds, sc.Cwd)
+		commands = append(commands, sc.Command)
+		args = append(args, append([]string(nil), sc.Args...))
+	}
+	m.mu.RUnlock()
+	m.config.SyncStdioRoots(core.ExtractLocalMCPServerDirs(cwds, commands, args))
 }
 
 // CallDirectTool invokes a named server and raw toolName directly (used by sub_mcp and Gemini-approved external_sub_mcp).

@@ -8,7 +8,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
@@ -17,12 +16,10 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/x500x/local-mcp-go/internal/core"
 	"github.com/x500x/local-mcp-go/internal/mcpclient"
@@ -55,6 +52,10 @@ func buildClaudeBridgeTools(
 						"type":        "boolean",
 						"description": "Include merged user & project CLAUDE.md / rules / MEMORY.md in output (default true).",
 					},
+					"promptFormat": map[string]any{
+						"type": "string", "enum": []string{"compact", "legacy"},
+						"description": "Default compact: activeUserDirectives holds the cleaned text, promptDocuments indexes sources. Legacy also includes cleaned content in each document.",
+					},
 					"mcpMode": map[string]any{
 						"type":        "string",
 						"enum":        []string{"deferred", "summary"},
@@ -71,13 +72,15 @@ func buildClaudeBridgeTools(
 					},
 					"describeTool": map[string]any{
 						"type":        "string",
-						"description": "ToolSearch equivalent: pass an upstream Sub-MCP tool name (e.g. 'seep__seep_pe_triage') or keyword to fetch its full description and inputSchema on demand.",
+						"description": "ToolSearch equivalent: pass an upstream Sub-MCP tool name (<prefix>__<tool>) or keyword to fetch its full description and inputSchema on demand.",
 					},
 				},
 			},
 			Handler: func(args map[string]any, _ core.AuthContext) core.ToolResult {
 				if boolArg(args, "syncMcp", true) && upstreams != nil {
 					upstreams.SyncClaudeCodeServers()
+				} else if strings.TrimSpace(strArg(args, "describeTool")) == "" {
+					cfg.SyncAutoAllowedDirs()
 				}
 				var pending []string
 				if upstreams != nil {
@@ -181,7 +184,6 @@ func buildClaudeBridgeTools(
 				}
 
 				hooksSummary := core.SummarizeClaudeToolHooks(s)
-				_, userDirectivesText, userDirectivesHash := core.ExtractUserClaudeDirectives(s)
 				out := map[string]any{
 					"ok":                   true,
 					"primaryWorkspaceRoot": snap.PrimaryWorkspaceRoot,
@@ -205,7 +207,7 @@ func buildClaudeBridgeTools(
 					"agentsCount":        len(agentsOut),
 					"agents":             agentsOut,
 					"upstreamMcpServers": mcpCatalog,
-					"dynamicRoutingRule": "Claude Code native parity: (1) Treat activeUserDirectives / promptDocuments (CLAUDE.md & rules) as top-priority environment constraints; any local edits to CLAUDE.md are pushed automatically on the next tool call. (2) User/workspace Skills & Commands carry full trigger descriptions while plugin-bundled skills fold into plugin-grouped deferredPluginSkills by default (and any skillOverrides='name-only' entries fold into deferredSkills)—call skill_hub(action='search', query=...) to search folded skills by keyword (SkillSearch parity), or skill_hub(action='load', skill_name='...' or 'plugin:skill') to read any SKILL.md and sub_file='references/...'. (3) Prefer batch_run(parallel=true) when reading multiple workspace files or running concurrent upstream Sub-MCP searches (e.g. exa + parallel). (4) PreToolUse/PostToolUse hooks execute automatically; use session_id or background=true on run_shell/external_shell for stateful shells & long jobs.",
+					"dynamicRoutingRule": core.BridgeToolRouting + " activeUserDirectives contains current local rules. Resolve deferred skills via skill_hub(action='search', query=...) or skill_hub(action='load', skill_name='plugin:skill'). Hooks run automatically when enabled; run_shell supports session_id and background=true.",
 					"permissionPolicy":   "Operations strictly inside workspaceRoots execute automatically without confirmation. Any path, command, or sub-MCP argument outside workspaceRoots MUST use external_fs, external_shell, external_sub_mcp, or workspace_switch so Google Gemini's chat UI natively prompts the user for approval.",
 				}
 				if len(deferredAgents) > 0 {
@@ -257,11 +259,20 @@ func buildClaudeBridgeTools(
 					}
 				}
 				syncSkillFields()
+				var delivered *string
 				if boolArg(args, "includePrompts", true) {
+					text, hash := core.FormatClaudeDirectives(snap.PrimaryWorkspaceRoot, snap.PromptDocuments)
+					delivered = &hash
+					if strArg(args, "promptFormat") != "legacy" {
+						// 保留原有的来源、范围、路径，不重复发送已合并到正文中的内容。
+						for i := range snap.PromptDocuments {
+							snap.PromptDocuments[i].Content = ""
+						}
+					}
 					out["promptDocuments"] = snap.PromptDocuments
-					if userDirectivesText != "" {
-						out["activeUserDirectives"] = userDirectivesText
-						out["userDirectivesHash"] = userDirectivesHash
+					if text != "" {
+						out["activeUserDirectives"] = text
+						out["userDirectivesHash"] = hash
 					}
 				}
 
@@ -366,7 +377,9 @@ func buildClaudeBridgeTools(
 						}
 					}
 				}
-				return paginateClaudeEnvResult(out, strArg(args, "cursor"))
+				res := core.JSONResult(out)
+				res.DeliveredRulesHash = delivered
+				return res
 			},
 		},
 		{
@@ -626,13 +639,13 @@ func buildClaudeBridgeTools(
 		},
 		{
 			Name:        "batch_run",
-			Description: "Quota-saving workspace batch runner (auto-allowed): executes multiple workspace-scoped tool calls or upstream Sub-MCP calls (e.g. exa + parallel searches, multi-file read_file/list_directory/skill_hub) in a single MCP request. Set parallel=true to execute steps concurrently via goroutines and avoid sequential timeouts. External approval tools (external_*, workspace_switch, GUI/open tools) are disallowed inside batch_run.",
+			Description: "Quota-saving workspace batch runner (auto-allowed): executes multiple workspace-scoped tool calls or upstream Sub-MCP calls in a single MCP request. Set parallel=true to execute steps concurrently via goroutines and avoid sequential timeouts. External approval tools (external_*, workspace_switch, GUI/open tools) are disallowed inside batch_run.",
 			ReadOnly:    true,
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"steps"},
 				"properties": map[string]any{
-					"parallel":       map[string]any{"type": "boolean", "description": "Execute steps concurrently via goroutines while preserving step order in results (ideal for multi-file reads or dual exa + parallel searches)."},
+					"parallel":       map[string]any{"type": "boolean", "description": "Execute steps concurrently via goroutines while preserving step order in results."},
 					"maxConcurrency": map[string]any{"type": "integer", "minimum": 1, "maximum": 12, "description": "Optional concurrency cap when parallel=true (default 6)."},
 					"stopOnError":    map[string]any{"type": "boolean"},
 					"steps": map[string]any{
@@ -968,12 +981,12 @@ func buildClaudeBridgeTools(
 				if !st.IsDir() {
 					return core.ErrorResult(fmt.Errorf("target_workspace_dir is not a directory: %s", abs))
 				}
-				realDir, err := filepath.EvalSymlinks(abs)
+				realDir, err := core.ResolveExistingPath(abs)
 				if err != nil {
-					realDir = filepath.Clean(abs)
+					return core.ErrorResult(err)
 				}
 				curState := cfg.State()
-				prevRoots := append([]string(nil), curState.AllowedRoots...)
+				prevRoots := append([]string(nil), curState.ConfiguredRoots()...)
 				var nextRoots []string
 				if boolArg(args, "replace_all_roots", false) {
 					nextRoots = []string{realDir}
@@ -983,15 +996,18 @@ func buildClaudeBridgeTools(
 						nextRoots = []string{realDir}
 					}
 				}
-				cfg.UpdateState(func(cs *core.ConfigState) {
+				if err := cfg.UpdateStateAndPersistToEnv(func(cs *core.ConfigState) {
 					cs.AllowedRoots = nextRoots
-				})
-				_ = cfg.PersistToEnv()
+				}); err != nil {
+					return core.ErrorResult(err)
+				}
 				if reg := getRegistry(); reg != nil && reg.PlanGate() != nil {
 					reg.PlanGate().ResetAll()
 				}
 				if upstreams != nil {
 					upstreams.SyncClaudeCodeServers()
+				} else {
+					cfg.SyncAutoAllowedDirs()
 				}
 				if onToolsChanged != nil {
 					onToolsChanged()
@@ -1001,7 +1017,7 @@ func buildClaudeBridgeTools(
 					"ok":                   true,
 					"previousRoots":        prevRoots,
 					"primaryWorkspaceRoot": core.PrimaryWorkspaceRoot(cfg.State()),
-					"workspaceRoots":       nextRoots,
+					"workspaceRoots":       snap.WorkspaceRoots,
 					"promptDocsCount":      len(snap.PromptDocuments),
 					"skillsCount":          len(snap.Skills),
 					"pluginsCount":         len(snap.Plugins),
@@ -1091,70 +1107,6 @@ func compactSkillSummary(desc string, maxBytes int) string {
 	return core.CompactFirstLineSummary(desc, maxBytes)
 }
 
-func paginateClaudeEnvResult(out map[string]any, rawCursor string) core.ToolResult {
-	fullBytes, err := json.Marshal(out)
-	if err != nil {
-		return core.ErrorResult(err)
-	}
-	fullStr := string(fullBytes)
-	cursor := strings.TrimSpace(rawCursor)
-	if len(fullStr) <= claudeEnvPageBytes && cursor == "" {
-		return core.TextResult(fullStr)
-	}
-
-	offset := 0
-	if cursor != "" {
-		n, perr := strconv.Atoi(cursor)
-		if perr != nil || n < 0 || n >= len(fullStr) || !utf8.RuneStart(fullStr[n]) {
-			return core.ErrorResult(fmt.Errorf("invalid claude_env cursor %q (totalBytes=%d)", cursor, len(fullStr)))
-		}
-		offset = n
-	}
-
-	rem := fullStr[offset:]
-	chunkBudget := 42000
-	if chunkBudget > len(rem) {
-		chunkBudget = len(rem)
-	}
-
-	var encoded []byte
-	for {
-		chunk, _ := core.TruncateUTF8Bytes(rem, chunkBudget)
-		if len(chunk) == 0 && len(rem) > 0 {
-			_, size := utf8.DecodeRuneInString(rem)
-			chunk = rem[:size]
-		}
-		nextOffset := offset + len(chunk)
-		hasMore := nextOffset < len(fullStr)
-		nextCursor := ""
-		if hasMore {
-			nextCursor = strconv.Itoa(nextOffset)
-		}
-		page := map[string]any{
-			"ok":             true,
-			"paginated":      true,
-			"budgetExceeded": len(fullStr) > claudeEnvPageBytes,
-			"budgetMaxBytes": claudeEnvPageBytes,
-			"totalBytes":     len(fullStr),
-			"offset":         offset,
-			"chunkBytes":     len(chunk),
-			"hasMore":        hasMore,
-			"nextCursor":     nextCursor,
-			"hint":           "Protected CLAUDE.md / user skills exceeded the single-response 56 KB budget without silent truncation. Repeat claude_env with identical options and cursor=nextCursor until hasMore=false, then concatenate chunk strings in order to recover the complete JSON.",
-			"chunk":          chunk,
-		}
-		encoded, err = json.Marshal(page)
-		if err != nil {
-			return core.ErrorResult(err)
-		}
-		if len(encoded) <= claudeEnvPageBytes || chunkBudget <= 4000 {
-			break
-		}
-		chunkBudget = chunkBudget * 4 / 5
-	}
-	return core.TextResult(string(encoded))
-}
-
 func isWorkspaceBatchAllowedTool(name string) bool {
 	if strings.Contains(name, "__") {
 		return true
@@ -1185,7 +1137,7 @@ func executeClaudeSkillScript(cfg *core.RuntimeConfig, skillName, scriptName str
 		return core.ErrorResult(fmt.Errorf("script_name must be a filename under scripts/"))
 	}
 	// 只校验 argv 或设置工作目录都不能保证脚本本身位于工作区内。
-	skillRoot, err := filepath.EvalSymlinks(sk.SkillDir)
+	skillRoot, err := core.ResolveExistingPath(sk.SkillDir)
 	if err != nil {
 		return core.ErrorResult(err)
 	}

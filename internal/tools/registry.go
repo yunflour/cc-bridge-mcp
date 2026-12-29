@@ -119,26 +119,27 @@ var (
 	}
 )
 
+type directiveScope struct{ kind, caller, session string }
+
 type claudeCallerSyncState struct {
-	hash           string
-	updatedAt      time.Time
-	reusesSessions bool
+	hash        string
+	previewHash string
+	updatedAt   time.Time
 }
 
 // Registry manages all deterministic built-in MCP tools plus aggregated upstream MCP tools, and implements core.MCPHandler.
 type Registry struct {
-	config         *core.RuntimeConfig
-	audit          *core.AuditLogger
-	upstreams      *mcpclient.Manager
-	masking        *masking.Manager
-	shellSessions  *ShellSessionManager
-	planGate       *PlanGateManager
-	byName         map[string]ToolDef
-	ordered        []ToolDef
-	syncMu         sync.Mutex
-	seenBySession  map[string]string
-	sessionCalls   map[string]int
-	seenByCaller   map[string]claudeCallerSyncState
+	config        *core.RuntimeConfig
+	audit         *core.AuditLogger
+	upstreams     *mcpclient.Manager
+	masking       *masking.Manager
+	shellSessions *ShellSessionManager
+	planGate      *PlanGateManager
+	byName        map[string]ToolDef
+	ordered       []ToolDef
+	syncMu        sync.Mutex
+	seenByCaller  map[directiveScope]claudeCallerSyncState
+	envPages      envPageCache
 }
 
 // SetMasking attaches a privacy masking manager to the tool registry.
@@ -176,9 +177,7 @@ func NewRegistry(
 		upstreams:     upstreams,
 		shellSessions: shellSessions,
 		planGate:      planGate,
-		seenBySession: make(map[string]string),
-		sessionCalls:  make(map[string]int),
-		seenByCaller:  make(map[string]claudeCallerSyncState),
+		seenByCaller:  make(map[directiveScope]claudeCallerSyncState),
 	}
 	all := make([]ToolDef, 0, 44)
 	all = append(all, buildClaudeBridgeTools(cfg, auth, upstreams, shellSessions, func() *Registry { return reg }, onToolsChanged)...)
@@ -386,12 +385,7 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 				reminders := append([]string(nil), pre.Reminders...)
 				reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
 				res = core.AttachHookRemindersToResult(res, reminders)
-				if allowEnvSync {
-					res = r.maybeSyncClaudeDirectives(name, r.config.State(), authCtx, res)
-				}
-				if r.masking != nil {
-					res, _, _ = r.masking.MaskToolResult(name, res)
-				}
+				res = r.finishToolResult(name, args, authCtx, res, allowEnvSync)
 				r.planGate.RecordAfterCall(r.config.State(), name, args, authCtx, !res.IsError)
 				r.audit.Record(core.AuditEvent{
 					Tool:       name,
@@ -436,17 +430,19 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 	}
 	args = pre.UpdatedArgs
 
-	res := t.Handler(args, authCtx)
-	reminders := append([]string(nil), pre.Reminders...)
-	reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
-	res = core.AttachHookRemindersToResult(res, reminders)
-	if allowEnvSync {
-		// Re-read r.config.State() in case workspace_switch just updated AllowedRoots!
-		res = r.maybeSyncClaudeDirectives(name, r.config.State(), authCtx, res)
-	}
-
-	if r.masking != nil {
-		res, _, _ = r.masking.MaskToolResult(name, res)
+	var res core.ToolResult
+	if cursor := strings.TrimSpace(strArg(args, "cursor")); name == "claude_env" && cursor != "" && cursor != "0" {
+		// 续页不重新发现文件、启动上游、执行钩子或对已脱敏的快照二次脱敏。
+		res = r.envPages.resume(r.envOwner(s, authCtx, args), cursor)
+		if allowEnvSync && !res.IsError && res.DeliveredRulesHash != nil {
+			r.noteDelivery(authCtx, *res.DeliveredRulesHash, false)
+		}
+	} else {
+		res = t.Handler(args, authCtx)
+		reminders := append([]string(nil), pre.Reminders...)
+		reminders = append(reminders, core.RunClaudePostToolHooks(s, name, args, res)...)
+		res = core.AttachHookRemindersToResult(res, reminders)
+		res = r.finishToolResult(name, args, authCtx, res, allowEnvSync)
 	}
 	r.planGate.RecordAfterCall(r.config.State(), name, args, authCtx, !res.IsError)
 	r.audit.Record(core.AuditEvent{
@@ -459,68 +455,86 @@ func (r *Registry) CallToolInternal(name string, args map[string]any, authCtx co
 	return res
 }
 
-func (r *Registry) maybeSyncClaudeDirectives(name string, s core.ConfigState, authCtx core.AuthContext, res core.ToolResult) core.ToolResult {
-	if res.IsError || name == "localmcp_info" || name == "gemini_bootstrap" {
-		return res
-	}
-	_, directivesText, rulesHash := core.ExtractUserClaudeDirectives(s)
-	if directivesText == "" || rulesHash == "" {
-		return res
-	}
+func deliveryScope(auth core.AuthContext) directiveScope {
+	return directiveScope{auth.Kind, auth.CallerID, strings.TrimSpace(auth.SessionID)}
+}
 
-	now := time.Now()
-	callerKey := authCtx.Kind + "|" + authCtx.CallerID
-	sessionID := strings.TrimSpace(authCtx.SessionID)
-
+func (r *Registry) noteDelivery(auth core.AuthContext, hash string, preview bool) {
 	r.syncMu.Lock()
-	if len(r.seenBySession) > 512 {
-		r.seenBySession = make(map[string]string)
-		r.sessionCalls = make(map[string]int)
+	defer r.syncMu.Unlock()
+	key := deliveryScope(auth)
+	if hash == "" {
+		delete(r.seenByCaller, key)
+		return
 	}
-	if len(r.seenByCaller) > 128 {
-		r.seenByCaller = make(map[string]claudeCallerSyncState)
-	}
-
-	callerState, hasCaller := r.seenByCaller[callerKey]
-	if sessionID != "" {
-		r.sessionCalls[sessionID]++
-		if r.sessionCalls[sessionID] >= 2 {
-			callerState.reusesSessions = true
+	if len(r.seenByCaller) >= 512 {
+		var oldest directiveScope
+		var when time.Time
+		for k, v := range r.seenByCaller {
+			if when.IsZero() || v.updatedAt.Before(when) {
+				oldest, when = k, v.updatedAt
+			}
 		}
+		delete(r.seenByCaller, oldest)
 	}
+	state := claudeCallerSyncState{updatedAt: time.Now()}
+	if preview {
+		state.previewHash = hash
+	} else {
+		state.hash = hash
+	}
+	r.seenByCaller[key] = state
+}
 
-	// Tools that already embed activeUserDirectives / activeClaudeDirectives in their primary output:
-	if name == "claude_env" || name == "computer_status" || name == "local_skills" {
-		callerState.hash = rulesHash
-		callerState.updatedAt = now
-		r.seenByCaller[callerKey] = callerState
-		if sessionID != "" {
-			r.seenBySession[sessionID] = rulesHash
-		}
+// finishToolResult 先准备同步内容，再脱敏、分页。失败或未交付的响应不推进同步版本。
+func (r *Registry) finishToolResult(name string, args map[string]any, auth core.AuthContext, res core.ToolResult, syncRules bool) core.ToolResult {
+	s := r.config.State() // workspace_switch 可能已更换主工作区。
+	preview := false
+	if syncRules && !res.IsError && len(res.Content) > 0 && name != "localmcp_info" && name != "gemini_bootstrap" {
+		r.syncMu.Lock()
+		previous, seen := r.seenByCaller[deliveryScope(auth)]
 		r.syncMu.Unlock()
+		switch {
+		case res.DeliveredRulesHash != nil:
+			if *res.DeliveredRulesHash == "" && seen {
+				res = core.AttachClaudeDirectivesSyncToResult(res, "cleared", "", core.PrimaryWorkspaceRoot(s), "")
+			}
+		case name == "claude_env" || name == "computer_status" || name == "local_skills":
+			// describeTool、includePrompts=false、local_skills(read) 和截断摘要均不冒充完整正文。
+		default:
+			_, text, hash := core.ExtractUserClaudeDirectives(s)
+			mode := ""
+			switch {
+			case hash == "" && seen:
+				mode = "cleared"
+			case hash == "":
+			case !seen:
+				mode = "initial_session_sync"
+			case previous.hash != hash && previous.previewHash != hash:
+				mode = "updated_on_disk"
+			case time.Since(previous.updatedAt) > 25*time.Minute:
+				mode = "initial_session_sync"
+			}
+			if mode != "" {
+				res = core.AttachClaudeDirectivesSyncToResult(res, mode, hash, core.PrimaryWorkspaceRoot(s), text)
+				preview = len(text) > core.DirectivePreviewBytes
+				res.DeliveredRulesHash = &hash
+			}
+		}
+	}
+	if r.masking != nil {
+		res, _, _ = r.masking.MaskToolResult(name, res)
+	}
+	if res.IsError {
 		return res
 	}
-
-	syncMode := ""
-	if hasCaller && callerState.hash != "" && callerState.hash != rulesHash {
-		syncMode = "updated_on_disk"
-	} else if !hasCaller || now.Sub(callerState.updatedAt) > 25*time.Minute {
-		syncMode = "initial_session_sync"
-	} else if sessionID != "" && callerState.reusesSessions && r.seenBySession[sessionID] != rulesHash {
-		syncMode = "new_mcp_session"
+	if name == "claude_env" && strings.TrimSpace(strArg(args, "describeTool")) == "" && len(res.Content) > 0 {
+		if len(res.Content[0].Text) > claudeEnvPageBytes || strings.TrimSpace(strArg(args, "cursor")) == "0" {
+			res = r.envPages.start(r.envOwner(s, auth, args), res)
+		}
 	}
-
-	callerState.hash = rulesHash
-	callerState.updatedAt = now
-	r.seenByCaller[callerKey] = callerState
-	if sessionID != "" {
-		r.seenBySession[sessionID] = rulesHash
-	}
-	r.syncMu.Unlock()
-
-	if syncMode != "" {
-		return core.AttachClaudeDirectivesSyncToResult(res, syncMode, rulesHash, core.PrimaryWorkspaceRoot(s), directivesText)
+	if syncRules && !res.IsError && res.DeliveredRulesHash != nil {
+		r.noteDelivery(auth, *res.DeliveredRulesHash, preview)
 	}
 	return res
 }
-
